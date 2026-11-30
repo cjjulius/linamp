@@ -734,6 +734,215 @@ fn read_id3v1_trailer(path: &std::path::Path) -> Option<Id3v1Trailer> {
     }
 }
 
+/// Title / artist / album recovered from an ID3v2 tag.
+struct Id3v2Text {
+    title: String,
+    artist: String,
+    album: String,
+}
+
+/// Read an ID3v2 tag's title/artist/album frames directly and leniently. This is
+/// the recovery path for tags lofty rejects or under-reads: some encoders write
+/// empty text frames or a malformed date frame that make lofty drop every text
+/// frame (or fail the whole file), even though valid TIT2/TPE1/TALB are present.
+/// Walking the frames ourselves and skipping the bad ones recovers the real values.
+/// Handles ID3v2.2/2.3/2.4, text encodings 0-3, tag-level and 2.4 per-frame
+/// unsynchronisation, and an extended header. `None` when there is no ID3v2 tag or
+/// no usable title/artist/album.
+fn read_id3v2_text(path: &std::path::Path) -> Option<Id3v2Text> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 10];
+    f.read_exact(&mut header).ok()?;
+    if &header[0..3] != b"ID3" {
+        return None;
+    }
+    let major = header[3];
+    if !(2..=4).contains(&major) {
+        return None; // unknown ID3v2 revision
+    }
+    let tag_flags = header[5];
+    // Synchsafe 28-bit size of the tag body (excludes the 10-byte header).
+    let size = syncsafe32(&header[6..10]);
+    if size == 0 || size > 64 * 1024 * 1024 {
+        return None; // empty or implausibly large
+    }
+    let mut body = vec![0u8; size];
+    f.read_exact(&mut body).ok()?;
+
+    // Tag-level unsynchronisation (2.2/2.3 apply it to the whole body).
+    if tag_flags & 0x80 != 0 && major < 4 {
+        body = de_unsynchronise(&body);
+    }
+
+    let mut pos = 0usize;
+    // Skip an extended header when present (2.3/2.4 use flag bit 6).
+    if major >= 3 && tag_flags & 0x40 != 0 {
+        if pos + 4 > body.len() {
+            return None;
+        }
+        if major == 4 {
+            // 2.4: a synchsafe size that INCLUDES itself.
+            pos = pos.saturating_add(syncsafe32(&body[pos..pos + 4]));
+        } else {
+            // 2.3: a plain 4-byte size that EXCLUDES itself.
+            pos = pos.saturating_add(4).saturating_add(be32(&body[pos..pos + 4]) as usize);
+        }
+    }
+
+    let id_len = if major == 2 { 3 } else { 4 };
+    let header_len = if major == 2 { 6 } else { 10 };
+    let mut out = Id3v2Text {
+        title: String::new(),
+        artist: String::new(),
+        album: String::new(),
+    };
+
+    while pos + header_len <= body.len() {
+        let id = &body[pos..pos + id_len];
+        if id[0] == 0 {
+            break; // padding marks the end of the frames
+        }
+        if !id.iter().all(|&c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+            break; // structure is off; stop rather than guess
+        }
+        let fsize = if major == 2 {
+            be24(&body[pos + 3..pos + 6]) as usize
+        } else if major == 4 {
+            syncsafe32(&body[pos + 4..pos + 8])
+        } else {
+            be32(&body[pos + 4..pos + 8]) as usize
+        };
+        let frame_flags: u16 = if major == 2 {
+            0
+        } else {
+            u16::from_be_bytes([body[pos + 8], body[pos + 9]])
+        };
+        let cstart = pos + header_len;
+        let cend = cstart.saturating_add(fsize).min(body.len());
+        pos = cstart.saturating_add(fsize); // advance by the declared size
+        if cend <= cstart {
+            continue; // empty frame
+        }
+        let want_title = id == b"TIT2" || id == b"TT2";
+        let want_artist = id == b"TPE1" || id == b"TP1";
+        let want_album = id == b"TALB" || id == b"TAL";
+        if !(want_title || want_artist || want_album) {
+            continue;
+        }
+        let mut content = body[cstart..cend].to_vec();
+        if major == 4 && frame_flags & 0x0002 != 0 {
+            content = de_unsynchronise(&content); // 2.4 per-frame unsynchronisation
+        }
+        let Some(text) = decode_text_frame(&content) else {
+            continue;
+        };
+        if want_title && out.title.is_empty() {
+            out.title = text;
+        } else if want_artist && out.artist.is_empty() {
+            out.artist = text;
+        } else if want_album && out.album.is_empty() {
+            out.album = text;
+        }
+    }
+
+    if out.title.is_empty() && out.artist.is_empty() && out.album.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Decode an ID3v2 text-frame body (a leading encoding byte then the text) into a
+/// trimmed String, taking the first value of a null-separated list. `None` when the
+/// frame carries no usable text.
+fn decode_text_frame(content: &[u8]) -> Option<String> {
+    let (enc, data) = content.split_first()?;
+    let decoded = match enc {
+        0 => {
+            // ISO-8859-1; repair any UTF-8 stored as raw bytes, as elsewhere.
+            let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+            let s: String = data[..end].iter().map(|&b| b as char).collect();
+            repair_mojibake(&s)
+        }
+        3 => {
+            // UTF-8
+            let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+            String::from_utf8_lossy(&data[..end]).into_owned()
+        }
+        1 => decode_utf16(data, None),        // UTF-16 with BOM
+        2 => decode_utf16(data, Some(false)), // UTF-16BE, no BOM
+        _ => return None,
+    };
+    let first = decoded.split('\u{0}').next().unwrap_or("").trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
+/// Decode UTF-16 bytes. `endian` None reads a leading BOM (defaulting to LE);
+/// Some(true) forces LE, Some(false) forces BE.
+fn decode_utf16(data: &[u8], endian: Option<bool>) -> String {
+    let (little, body) = match endian {
+        Some(le) => (le, data),
+        None => {
+            if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE {
+                (true, &data[2..])
+            } else if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+                (false, &data[2..])
+            } else {
+                (true, data)
+            }
+        }
+    };
+    let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|c| {
+            if little {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Reverse ID3v2 unsynchronisation: the 0x00 inserted after every 0xFF is removed.
+fn de_unsynchronise(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        if data[i] == 0xFF && i + 1 < data.len() && data[i + 1] == 0x00 {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// A 32-bit big-endian integer from the first 4 bytes.
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// A 24-bit big-endian integer from the first 3 bytes.
+fn be24(b: &[u8]) -> u32 {
+    ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32)
+}
+
+/// A 28-bit synchsafe integer (7 bits per byte) from the first 4 bytes.
+fn syncsafe32(b: &[u8]) -> usize {
+    (((b[0] & 0x7f) as usize) << 21)
+        | (((b[1] & 0x7f) as usize) << 14)
+        | (((b[2] & 0x7f) as usize) << 7)
+        | ((b[3] & 0x7f) as usize)
+}
+
 /// A single track in the playlist with cached metadata.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -849,21 +1058,37 @@ impl Track {
                     }
                 }
             }
-        } else {
-            // lofty could not parse the file at all. Some MP3s carry a malformed
-            // ID3v2 frame (for example a bad date/timestamp) that lofty rejects
-            // outright, which discards every tag including a perfectly good ID3v1.
-            // Recover the ID3v1 trailer directly so the playlist shows real
-            // metadata instead of the filename.
+        }
+        // Sloppy or malformed ID3 tags that lofty rejects or under-reads: when the
+        // lofty read produced no title/artist (an empty or partly-dropped ID3v2, or a
+        // file lofty could not parse at all), recover the fields ourselves. Some
+        // encoders write empty text frames or a bad date frame that make lofty drop
+        // valid TIT2/TPE1/TALB, or fail the whole file; read the ID3v2 text frames
+        // leniently first, then the ID3v1 trailer, for any field still unset.
+        if !tag_title || self.artist.trim().is_empty() {
+            if let Some(v2) = read_id3v2_text(&self.path) {
+                if !tag_title && !v2.title.trim().is_empty() {
+                    self.title = v2.title;
+                    tag_title = true;
+                }
+                if self.artist.trim().is_empty() && !v2.artist.trim().is_empty() {
+                    self.artist = v2.artist;
+                }
+                if self.album.trim().is_empty() && !v2.album.trim().is_empty() {
+                    self.album = v2.album;
+                }
+            }
+        }
+        if !tag_title || self.artist.trim().is_empty() {
             if let Some(v1) = read_id3v1_trailer(&self.path) {
-                if !v1.title.trim().is_empty() {
+                if !tag_title && !v1.title.trim().is_empty() {
                     self.title = v1.title;
                     tag_title = true;
                 }
-                if !v1.artist.trim().is_empty() {
+                if self.artist.trim().is_empty() && !v1.artist.trim().is_empty() {
                     self.artist = v1.artist;
                 }
-                if !v1.album.trim().is_empty() {
+                if self.album.trim().is_empty() && !v1.album.trim().is_empty() {
                     self.album = v1.album;
                 }
             }
@@ -1736,6 +1961,71 @@ mod tests {
     /// accurate figure where it does not (the synthesized formats render at 44.1 kHz, and lossless
     /// streams get a size/duration estimate). Runs over the local corpus, so it is ignored on CI
     /// where qa-music is absent. Needs the ffmpeg/gme/openmpt/adplug features for the full set.
+    /// Regression: the lenient ID3v2 reader recovers title/artist/album from a tag
+    /// that has empty text frames before the populated ones (the exact shape lofty
+    /// drops), mirroring the OutRun soundtrack file. Covers Latin-1 and UTF-16.
+    #[test]
+    fn id3v2_reader_recovers_frames_past_empty_ones() {
+        // A single ID3v2.3 text frame: 4-char id, 4-byte big-endian size, 2 flags.
+        fn frame(id: &[u8; 4], content: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(id);
+            v.extend_from_slice(&(content.len() as u32).to_be_bytes());
+            v.extend_from_slice(&[0, 0]);
+            v.extend_from_slice(content);
+            v
+        }
+        // Latin-1 text frame content: encoding byte 0, then the bytes.
+        fn latin1(s: &str) -> Vec<u8> {
+            let mut v = vec![0u8];
+            v.extend_from_slice(s.as_bytes());
+            v
+        }
+        fn syncsafe(n: usize) -> [u8; 4] {
+            [
+                ((n >> 21) & 0x7f) as u8,
+                ((n >> 14) & 0x7f) as u8,
+                ((n >> 7) & 0x7f) as u8,
+                (n & 0x7f) as u8,
+            ]
+        }
+        let mut body = Vec::new();
+        // Empty text frames (encoding byte only) ahead of the real ones.
+        body.extend_from_slice(&frame(b"TENC", &[0u8]));
+        body.extend_from_slice(&frame(b"TPOS", &[0u8]));
+        body.extend_from_slice(&frame(b"TIT2", &latin1("Magical Sound Shower")));
+        body.extend_from_slice(&frame(b"TPE1", &latin1("Outrun")));
+        body.extend_from_slice(&frame(b"TALB", &latin1("Segacon Disc 2")));
+        let mut tag = Vec::new();
+        tag.extend_from_slice(b"ID3");
+        tag.extend_from_slice(&[3, 0, 0]); // v2.3, rev 0, no flags
+        tag.extend_from_slice(&syncsafe(body.len()));
+        tag.extend_from_slice(&body);
+
+        let p = std::env::temp_dir().join("linamp_id3v2_reader.bin");
+        std::fs::write(&p, &tag).unwrap();
+        let t = read_id3v2_text(&p).expect("ID3v2 text recovered");
+        assert_eq!(t.title, "Magical Sound Shower");
+        assert_eq!(t.artist, "Outrun");
+        assert_eq!(t.album, "Segacon Disc 2");
+
+        // UTF-16 (encoding 1, little-endian BOM) must decode too.
+        let mut utf = vec![1u8, 0xFF, 0xFE];
+        for u in "Café".encode_utf16() {
+            utf.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut body2 = Vec::new();
+        body2.extend_from_slice(&frame(b"TIT2", &utf));
+        let mut tag2 = Vec::new();
+        tag2.extend_from_slice(b"ID3");
+        tag2.extend_from_slice(&[3, 0, 0]);
+        tag2.extend_from_slice(&syncsafe(body2.len()));
+        tag2.extend_from_slice(&body2);
+        std::fs::write(&p, &tag2).unwrap();
+        assert_eq!(read_id3v2_text(&p).unwrap().title, "Café");
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// Regression: the ID3v1 trailer parser recovers title/artist/album from the
     /// fixed 128-byte layout. This is the path Track::load uses when lofty fails to
     /// parse a file outright (for example a malformed ID3v2 frame it rejects), so a
