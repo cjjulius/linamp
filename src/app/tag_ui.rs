@@ -737,10 +737,15 @@ impl super::LinAmpApp {
                 }
 
                 // Copying to/from ID3v1 only applies to MP3 (the single-tag
-                // formats have no ID3v1).
-                let can_copy = on && id3 && ed.v2_on && !ed.single;
-                let mut do_copy_to = k_to && can_copy;
-                let mut do_copy_from = k_from && can_copy;
+                // formats have no ID3v1). Each direction needs its SOURCE tag on:
+                // "Copy to ID3v1" reads ID3v2, "Copy from ID3v1" reads ID3v1. Each
+                // auto-checks its destination tag when it runs, so a file with only
+                // one populated tag copies to the other in a single press (no need
+                // to tick the empty tag first).
+                let can_copy_to = on && id3 && !ed.single && ed.v2_on;
+                let can_copy_from = on && id3 && !ed.single && ed.v1_on;
+                let mut do_copy_to = k_to && can_copy_to;
+                let mut do_copy_from = k_from && can_copy_from;
                 ui.horizontal(|ui| {
                     // Update and the copy buttons only apply to an editable Tags/ID3
                     // tab; a read-only native tab has no Update button.
@@ -753,7 +758,7 @@ impl super::LinAmpApp {
                         close = true;
                     }
                     if id3 && !ed.single {
-                        ui.add_enabled_ui(can_copy, |ui| {
+                        ui.add_enabled_ui(can_copy_to, |ui| {
                             let to = ui.button(mnem("Copy to ID3v1", 5));
                             if to.clicked() {
                                 do_copy_to = true;
@@ -761,6 +766,8 @@ impl super::LinAmpApp {
                             if k_to {
                                 to.request_focus();
                             }
+                        });
+                        ui.add_enabled_ui(can_copy_from, |ui| {
                             let from = ui.button(mnem("Copy from ID3v1", 5));
                             if from.clicked() {
                                 do_copy_from = true;
@@ -792,6 +799,7 @@ impl super::LinAmpApp {
                     cp(&mut ed.v1.comment, &ed.v2.comment, crate::tags::V1_MAX_TEXT);
                 }
                 if do_copy_from {
+                    ed.v2_on = true; // checking v2 un-greys its fields first
                     let cp = |dst: &mut String, src: &str| {
                         if !src.trim().is_empty() {
                             *dst = src.to_string();

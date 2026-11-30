@@ -473,6 +473,54 @@ fn file_name_key(p: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// Lowercased sort key for a tag field, falling back to the file name when the
+/// field is empty. Untagged files (which have no artist or album) then sort by
+/// file name in among the tagged tracks, instead of all clumping at the top under
+/// the empty string. Title defaults to the file stem on load so it is rarely
+/// empty, but the same fallback keeps a blank or whitespace-only value from
+/// clumping there too.
+fn sort_field_or_filename(value: &str, path: &std::path::Path) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        file_name_key(path)
+    } else {
+        trimmed.to_lowercase()
+    }
+}
+
+/// Reorder `tracks` in place by `key`. A tag-based sort (title/artist/album)
+/// falls back to the file name for any track whose field is empty, so untagged
+/// files sort by name in among the tagged ones rather than clumping at the top.
+fn sort_tracks(tracks: &mut [crate::playlist::Track], key: SortKey) {
+    match key {
+        SortKey::Custom => {}
+        SortKey::Title => {
+            tracks.sort_by_cached_key(|a| sort_field_or_filename(&a.title, &a.path))
+        }
+        SortKey::Artist => tracks.sort_by_cached_key(|a| {
+            (
+                sort_field_or_filename(&a.artist, &a.path),
+                a.album.to_lowercase(),
+                a.title.to_lowercase(),
+            )
+        }),
+        SortKey::Album => tracks.sort_by_cached_key(|a| {
+            (
+                sort_field_or_filename(&a.album, &a.path),
+                a.title.to_lowercase(),
+            )
+        }),
+        SortKey::Duration => tracks.sort_by_key(|a| a.duration),
+        SortKey::Filename => tracks.sort_by_key(|a| file_name_key(&a.path)),
+        SortKey::Path => tracks.sort_by(|a, b| {
+            a.path
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.path.to_string_lossy().to_lowercase())
+        }),
+    }
+}
+
 /// Categories in the Preferences window's left sidebar. The classic player groups
 /// its many options in a tree; LinAmp uses a flat category list that the
 /// buildout can extend (Title display, Audio, Skins, File types, Library…).
@@ -1705,32 +1753,7 @@ impl LinAmpApp {
 
     fn sort_playlist(&mut self) {
         let cur = self.playlist.current_track().map(|t| t.path.clone());
-        let t = &mut self.playlist.tracks;
-        match self.sort_key {
-            SortKey::Custom => {}
-            SortKey::Title => t.sort_by_key(|a| a.title.to_lowercase()),
-            SortKey::Artist => t.sort_by(|a, b| {
-                (a.artist.to_lowercase(), a.album.to_lowercase(), a.title.to_lowercase()).cmp(&(
-                    b.artist.to_lowercase(),
-                    b.album.to_lowercase(),
-                    b.title.to_lowercase(),
-                ))
-            }),
-            SortKey::Album => t.sort_by(|a, b| {
-                (a.album.to_lowercase(), a.title.to_lowercase())
-                    .cmp(&(b.album.to_lowercase(), b.title.to_lowercase()))
-            }),
-            SortKey::Duration => t.sort_by_key(|a| a.duration),
-            SortKey::Filename => {
-                t.sort_by_key(|a| file_name_key(&a.path))
-            }
-            SortKey::Path => t.sort_by(|a, b| {
-                a.path
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .cmp(&b.path.to_string_lossy().to_lowercase())
-            }),
-        }
+        sort_tracks(&mut self.playlist.tracks, self.sort_key);
         self.restore_current(cur);
     }
 
@@ -4210,7 +4233,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, label: &str) -> egui::Response {
 mod tests {
     use super::{
         cd_entry_matches_disc, crossfade_due, eject_should_stop, file_name_key, parse_time,
-        reorder_play_next, taskbar_restore_step,
+        reorder_play_next, sort_tracks, taskbar_restore_step, SortKey,
     };
 
     #[test]
@@ -4333,6 +4356,46 @@ mod tests {
             ["/z/Alpha.mp3", "/a/beta.mp3"].iter().map(|p| file_name_key(Path::new(p))).collect();
         names.sort();
         assert_eq!(names, vec!["alpha.mp3".to_string(), "beta.mp3".to_string()]);
+    }
+
+    #[test]
+    fn artist_sort_places_untagged_files_by_filename() {
+        use crate::playlist::Track;
+        use std::path::PathBuf;
+
+        let track = |path: &str, artist: &str, title: &str| {
+            let mut t = Track::new(PathBuf::from(path));
+            t.artist = artist.into();
+            t.title = title.into();
+            t
+        };
+
+        // An untagged file (no artist) alongside tagged tracks. Its file name
+        // starts with "ATHF", so by-artist sort should drop it in among the A's,
+        // not clump it at the top under the empty artist string.
+        let mut tracks = vec![
+            track("/m/zeppelin.flac", "Led Zeppelin", "Kashmir"),
+            track("/m/Soundtracks/TV/ATHF/ATHF - No Longer Safe.wav", "", "ATHF - No Longer Safe"),
+            track("/m/beatles.mp3", "The Beatles", "Hey Jude"),
+            track("/m/abba.mp3", "ABBA", "SOS"),
+        ];
+        sort_tracks(&mut tracks, SortKey::Artist);
+
+        let order: Vec<&str> = tracks
+            .iter()
+            .map(|t| t.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                "abba.mp3",                      // "abba"
+                "ATHF - No Longer Safe.wav",     // filename fallback -> "athf - ..."
+                "zeppelin.flac",                 // "led zeppelin"
+                "beatles.mp3",                   // "the beatles"
+            ]
+        );
+        // The untagged file must not be first (the old empty-string behaviour).
+        assert_ne!(order[0], "ATHF - No Longer Safe.wav");
     }
 
     #[test]
