@@ -763,19 +763,46 @@ impl Track {
             self.bitrate = props.audio_bitrate();
             self.channels = props.channels();
 
-            if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
-                if let Some(t) = tag.title() {
-                    let t = repair_mojibake(&t);
-                    if !t.trim().is_empty() {
-                        self.title = t;
-                        tag_title = true;
+            // Read title/artist/album across every tag in the file, preferring the
+            // primary tag (ID3v2 on MP3) but falling back to any other tag for a
+            // field the primary leaves blank. An MP3 can carry an empty-but-present
+            // ID3v2 alongside a populated ID3v1; lofty returns the empty ID3v2 as the
+            // primary tag, so reading only that tag showed the filename instead of
+            // the ID3v1 title/artist. Scanning all tags (primary first) fixes that.
+            let mut ordered: Vec<&lofty::tag::Tag> = Vec::new();
+            if let Some(p) = tagged.primary_tag() {
+                ordered.push(p);
+            }
+            for t in tagged.tags() {
+                if !ordered.iter().any(|x| std::ptr::eq(*x, t)) {
+                    ordered.push(t);
+                }
+            }
+            for tag in ordered {
+                if !tag_title {
+                    if let Some(t) = tag.title() {
+                        let t = repair_mojibake(&t);
+                        if !t.trim().is_empty() {
+                            self.title = t;
+                            tag_title = true;
+                        }
                     }
                 }
-                if let Some(a) = tag.artist() {
-                    self.artist = repair_mojibake(&a);
+                if self.artist.trim().is_empty() {
+                    if let Some(a) = tag.artist() {
+                        let a = repair_mojibake(&a);
+                        if !a.trim().is_empty() {
+                            self.artist = a;
+                        }
+                    }
                 }
-                if let Some(al) = tag.album() {
-                    self.album = repair_mojibake(&al);
+                if self.album.trim().is_empty() {
+                    if let Some(al) = tag.album() {
+                        let al = repair_mojibake(&al);
+                        if !al.trim().is_empty() {
+                            self.album = al;
+                        }
+                    }
                 }
             }
         }
@@ -1647,6 +1674,47 @@ mod tests {
     /// accurate figure where it does not (the synthesized formats render at 44.1 kHz, and lossless
     /// streams get a size/duration estimate). Runs over the local corpus, so it is ignored on CI
     /// where qa-music is absent. Needs the ffmpeg/gme/openmpt/adplug features for the full set.
+    /// Regression: an MP3 that carries an empty-but-present ID3v2 alongside a
+    /// populated ID3v1 must show the ID3v1 title/artist in the playlist, not the
+    /// filename. lofty returns the empty ID3v2 as the primary tag, so Track::load
+    /// has to fall back to the ID3v1 tag for the fields the primary leaves blank.
+    #[test]
+    fn id3v1_fills_the_playlist_when_id3v2_is_empty() {
+        let src = Path::new("music/Aria Nocturne - Crystal Harbor.mp3");
+        if !src.exists() {
+            return; // sample not in this checkout
+        }
+        let tmp = std::env::temp_dir().join("linamp_id3v1_fallback.mp3");
+        std::fs::copy(src, &tmp).unwrap();
+
+        // Write an empty ID3v2 (present, no title/artist) and a populated ID3v1.
+        let v1 = crate::tags::Id3Fields {
+            title: "V1 Title".into(),
+            artist: "V1 Artist".into(),
+            album: "V1 Album".into(),
+            ..Default::default()
+        };
+        let empty_v2 = crate::tags::Id3Fields::default();
+        crate::tags::write_id3(&tmp, Some(&v1), Some(&empty_v2), true).unwrap();
+
+        // Precondition: the primary tag (ID3v2) has no title, i.e. the bug scenario.
+        {
+            use lofty::file::TaggedFileExt;
+            use lofty::tag::Accessor;
+            let tagged = lofty::read_from_path(&tmp).unwrap();
+            if let Some(pt) = tagged.primary_tag() {
+                assert!(pt.title().is_none(), "expected an empty primary (ID3v2) tag");
+            }
+        }
+
+        let mut track = Track::new(tmp.clone());
+        track.load();
+        assert_eq!(track.title, "V1 Title", "ID3v1 title should fill the playlist");
+        assert_eq!(track.artist, "V1 Artist", "ID3v1 artist should fill the playlist");
+        assert_eq!(track.album, "V1 Album", "ID3v1 album should fill the playlist");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
     #[test]
     #[ignore = "needs the local qa-music corpus and all decoder features"]
     fn every_supported_sample_shows_rate_and_bitrate() {
