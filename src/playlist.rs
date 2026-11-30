@@ -943,6 +943,195 @@ fn syncsafe32(b: &[u8]) -> usize {
         | ((b[3] & 0x7f) as usize)
 }
 
+/// Title / artist / album recovered from an ASF (Windows Media / .wma) file.
+struct AsfTags {
+    title: String,
+    artist: String,
+    album: String,
+}
+
+// ASF object GUIDs, stored on disk little-endian for the first three components.
+const ASF_HEADER_GUID: [u8; 16] = [
+    0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+const ASF_CONTENT_DESC_GUID: [u8; 16] = [
+    0x33, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C,
+];
+const ASF_EXT_CONTENT_DESC_GUID: [u8; 16] = [
+    0x40, 0xA4, 0xD0, 0xD2, 0x07, 0xE3, 0xD2, 0x11, 0x97, 0xF0, 0x00, 0xA0, 0xC9, 0x5E, 0xA8, 0x50,
+];
+
+/// Read title/artist/album from an ASF (.wma) file. lofty 0.21 has no ASF reader
+/// and symphonia is not built with one, so without this every Windows Media file
+/// falls back to its filename. An ASF file is a flat list of objects, each a
+/// 16-byte GUID + a u64 little-endian size; the Header Object's children carry
+/// the metadata. Title and Author come from the Content Description Object;
+/// WM/AlbumTitle (and WM/AlbumArtist, used only when Author is blank) come from
+/// the Extended Content Description Object. All strings are UTF-16LE. `None` when
+/// the file is not ASF or carries none of the three fields.
+fn read_asf_tags(path: &std::path::Path) -> Option<AsfTags> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    // Peek the Header Object header (16-byte GUID + u64 LE size) so non-ASF files
+    // cost only this small read before bailing.
+    let mut head = [0u8; 24];
+    f.read_exact(&mut head).ok()?;
+    if head[0..16] != ASF_HEADER_GUID {
+        return None;
+    }
+    let header_size = u64::from_le_bytes(head[16..24].try_into().ok()?);
+    // The header holds any embedded album art, so cap the read to keep a bogus or
+    // oversized size from allocating unbounded; 8 MiB covers real tag headers.
+    const MAX_HEADER: u64 = 8 * 1024 * 1024;
+    let want = header_size.max(24).min(MAX_HEADER) as usize;
+    let mut buf = Vec::with_capacity(want);
+    buf.extend_from_slice(&head);
+    // The file may be shorter than the declared size; keep what we actually read.
+    let mut rest = vec![0u8; want.saturating_sub(24)];
+    let mut filled = 0usize;
+    while filled < rest.len() {
+        match f.read(&mut rest[filled..]) {
+            Ok(0) => break,
+            Ok(k) => filled += k,
+            Err(_) => break,
+        }
+    }
+    rest.truncate(filled);
+    buf.extend_from_slice(&rest);
+    read_asf_tags_from_bytes(&buf)
+}
+
+/// Parse title/artist/album from the bytes of an ASF file (starting at the Header
+/// Object GUID). Split out from `read_asf_tags` so it can be tested without a file.
+fn read_asf_tags_from_bytes(buf: &[u8]) -> Option<AsfTags> {
+    if buf.len() < 30 || buf[0..16] != ASF_HEADER_GUID {
+        return None;
+    }
+    let mut title = String::new();
+    let mut artist = String::new();
+    let mut album = String::new();
+    let mut album_artist = String::new();
+
+    // Walk the header's child objects (they start after the 30-byte Header Object
+    // header): each is GUID(16) + size(8 LE, includes the 24-byte object header) +
+    // data.
+    let mut pos = 30usize;
+    while pos + 24 <= buf.len() {
+        let guid = &buf[pos..pos + 16];
+        let obj_size = u64::from_le_bytes(buf[pos + 16..pos + 24].try_into().ok()?) as usize;
+        if obj_size < 24 {
+            break; // malformed; a child can't be smaller than its own header
+        }
+        let data_start = pos + 24;
+        let data_end = pos.saturating_add(obj_size).min(buf.len());
+        let data = &buf[data_start..data_end];
+        if guid == ASF_CONTENT_DESC_GUID {
+            parse_asf_content_description(data, &mut title, &mut artist);
+        } else if guid == ASF_EXT_CONTENT_DESC_GUID {
+            parse_asf_ext_content_description(data, &mut album, &mut album_artist);
+        }
+        pos = pos.saturating_add(obj_size);
+    }
+
+    if artist.trim().is_empty() {
+        artist = album_artist;
+    }
+    let title = title.trim().to_string();
+    let artist = artist.trim().to_string();
+    let album = album.trim().to_string();
+    if title.is_empty() && artist.is_empty() && album.is_empty() {
+        None
+    } else {
+        Some(AsfTags { title, artist, album })
+    }
+}
+
+/// Parse an ASF Content Description Object body: five u16 LE lengths (Title,
+/// Author, Copyright, Description, Rating) followed by those UTF-16LE strings.
+/// Fills title from Title and artist from Author.
+fn parse_asf_content_description(d: &[u8], title: &mut String, artist: &mut String) {
+    if d.len() < 10 {
+        return;
+    }
+    let lens: [usize; 5] = std::array::from_fn(|i| {
+        u16::from_le_bytes([d[i * 2], d[i * 2 + 1]]) as usize
+    });
+    let mut off = 10usize;
+    let mut field = |len: usize| -> String {
+        let start = off.min(d.len());
+        let end = off.saturating_add(len).min(d.len());
+        off = off.saturating_add(len);
+        decode_asf_string(&d[start..end])
+    };
+    let t = field(lens[0]); // Title
+    let a = field(lens[1]); // Author
+    if title.trim().is_empty() && !t.trim().is_empty() {
+        *title = t;
+    }
+    if artist.trim().is_empty() && !a.trim().is_empty() {
+        *artist = a;
+    }
+}
+
+/// Parse an ASF Extended Content Description Object body: a u16 LE descriptor
+/// count, then name/value descriptors. Picks up WM/AlbumTitle and WM/AlbumArtist
+/// (both Unicode-string descriptors).
+fn parse_asf_ext_content_description(d: &[u8], album: &mut String, album_artist: &mut String) {
+    if d.len() < 2 {
+        return;
+    }
+    let count = u16::from_le_bytes([d[0], d[1]]) as usize;
+    let mut off = 2usize;
+    for _ in 0..count {
+        if off + 2 > d.len() {
+            break;
+        }
+        let name_len = u16::from_le_bytes([d[off], d[off + 1]]) as usize;
+        off += 2;
+        if off + name_len > d.len() {
+            break;
+        }
+        let name = decode_asf_string(&d[off..off + name_len]);
+        off += name_len;
+        if off + 4 > d.len() {
+            break;
+        }
+        let dtype = u16::from_le_bytes([d[off], d[off + 1]]);
+        let val_len = u16::from_le_bytes([d[off + 2], d[off + 3]]) as usize;
+        off += 4;
+        if off + val_len > d.len() {
+            break;
+        }
+        let val_bytes = &d[off..off + val_len];
+        off += val_len;
+        if dtype != 0 {
+            continue; // only Unicode-string descriptors carry the text we want
+        }
+        match name.trim_end_matches('\u{0}') {
+            "WM/AlbumTitle" => {
+                let v = decode_asf_string(val_bytes);
+                if album.trim().is_empty() && !v.trim().is_empty() {
+                    *album = v;
+                }
+            }
+            "WM/AlbumArtist" => {
+                let v = decode_asf_string(val_bytes);
+                if album_artist.trim().is_empty() && !v.trim().is_empty() {
+                    *album_artist = v;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Decode an ASF UTF-16LE string, dropping the trailing NUL terminator(s).
+fn decode_asf_string(bytes: &[u8]) -> String {
+    decode_utf16(bytes, Some(true))
+        .trim_end_matches('\u{0}')
+        .to_string()
+}
+
 /// A single track in the playlist with cached metadata.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -1090,6 +1279,25 @@ impl Track {
                 }
                 if self.album.trim().is_empty() && !v1.album.trim().is_empty() {
                     self.album = v1.album;
+                }
+            }
+        }
+        // ASF / Windows Media (.wma): lofty has no ASF reader and symphonia is not
+        // built with one, so without this every WMA shows its filename. Parse the
+        // ASF header's Content Description and Extended Content Description for the
+        // title/artist/album directly. The GUID check bails instantly on non-ASF
+        // files, so this costs a non-WMA track only one small read.
+        if !tag_title || self.artist.trim().is_empty() {
+            if let Some(asf) = read_asf_tags(&self.path) {
+                if !tag_title && !asf.title.trim().is_empty() {
+                    self.title = asf.title;
+                    tag_title = true;
+                }
+                if self.artist.trim().is_empty() && !asf.artist.trim().is_empty() {
+                    self.artist = asf.artist;
+                }
+                if self.album.trim().is_empty() && !asf.album.trim().is_empty() {
+                    self.album = asf.album;
                 }
             }
         }
@@ -1955,6 +2163,131 @@ pub fn playable(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    /// UTF-16LE bytes of `s` with the trailing NUL terminator ASF strings carry.
+    fn asf_u16(s: &str) -> Vec<u8> {
+        let mut v: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+        v.extend_from_slice(&[0, 0]);
+        v
+    }
+
+    /// Wrap a body in an ASF object: GUID(16) + u64 LE size (incl. the 24-byte
+    /// header) + body.
+    fn asf_object(guid: &[u8; 16], body: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(guid);
+        v.extend_from_slice(&((24 + body.len()) as u64).to_le_bytes());
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// A minimal in-memory ASF/WMA file with the given title/artist in the Content
+    /// Description Object and album in the Extended Content Description Object.
+    fn synth_wma(title: &str, artist: &str, album: &str) -> Vec<u8> {
+        let title_b = asf_u16(title);
+        let author_b = asf_u16(artist);
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&(title_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&(author_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes()); // copyright
+        cd.extend_from_slice(&0u16.to_le_bytes()); // description
+        cd.extend_from_slice(&0u16.to_le_bytes()); // rating
+        cd.extend_from_slice(&title_b);
+        cd.extend_from_slice(&author_b);
+        let cd_obj = asf_object(&ASF_CONTENT_DESC_GUID, &cd);
+
+        let name_b = asf_u16("WM/AlbumTitle");
+        let val_b = asf_u16(album);
+        let mut ecd = Vec::new();
+        ecd.extend_from_slice(&1u16.to_le_bytes()); // descriptor count
+        ecd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        ecd.extend_from_slice(&name_b);
+        ecd.extend_from_slice(&0u16.to_le_bytes()); // type 0 = Unicode string
+        ecd.extend_from_slice(&(val_b.len() as u16).to_le_bytes());
+        ecd.extend_from_slice(&val_b);
+        let ecd_obj = asf_object(&ASF_EXT_CONTENT_DESC_GUID, &ecd);
+
+        let mut children = Vec::new();
+        children.extend_from_slice(&cd_obj);
+        children.extend_from_slice(&ecd_obj);
+
+        let mut file = Vec::new();
+        file.extend_from_slice(&ASF_HEADER_GUID);
+        file.extend_from_slice(&((30 + children.len()) as u64).to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes()); // child count
+        file.push(0x01);
+        file.push(0x02);
+        file.extend_from_slice(&children);
+        file
+    }
+
+    /// WMA tags live in the ASF header, which neither lofty nor symphonia reads;
+    /// the native ASF reader must recover title/artist/album so a .wma shows real
+    /// metadata instead of its filename.
+    #[test]
+    fn asf_reader_recovers_wma_tags() {
+        let bytes = synth_wma("Lyphard Melodie", "Richard Clayderman", "Richard Clayderman");
+        let t = read_asf_tags_from_bytes(&bytes).expect("ASF tags");
+        assert_eq!(t.title, "Lyphard Melodie");
+        assert_eq!(t.artist, "Richard Clayderman");
+        assert_eq!(t.album, "Richard Clayderman");
+
+        // End to end through Track::load, which is what the playlist and library use.
+        let dir = std::env::temp_dir().join("linamp-asf-test");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sample.wma");
+        std::fs::write(&p, &bytes).unwrap();
+        let track = Track::from_path(p.clone());
+        assert_eq!(track.title, "Lyphard Melodie");
+        assert_eq!(track.artist, "Richard Clayderman");
+        assert_eq!(track.album, "Richard Clayderman");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// A non-ASF file must be left alone (the GUID check bails), and an ASF file
+    /// with no Author falls back to WM/AlbumArtist for the artist.
+    #[test]
+    fn asf_reader_ignores_non_asf_and_falls_back_to_album_artist() {
+        assert!(read_asf_tags_from_bytes(b"ID3\x04\x00\x00not asf at all").is_none());
+
+        // Author blank, but WM/AlbumArtist present -> artist from album artist.
+        let title_b = asf_u16("Song");
+        let author_b = asf_u16(""); // empty Author
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&(title_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&(author_b.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&title_b);
+        cd.extend_from_slice(&author_b);
+        let cd_obj = asf_object(&ASF_CONTENT_DESC_GUID, &cd);
+
+        let name_b = asf_u16("WM/AlbumArtist");
+        let val_b = asf_u16("The Band");
+        let mut ecd = Vec::new();
+        ecd.extend_from_slice(&1u16.to_le_bytes());
+        ecd.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+        ecd.extend_from_slice(&name_b);
+        ecd.extend_from_slice(&0u16.to_le_bytes());
+        ecd.extend_from_slice(&(val_b.len() as u16).to_le_bytes());
+        ecd.extend_from_slice(&val_b);
+        let ecd_obj = asf_object(&ASF_EXT_CONTENT_DESC_GUID, &ecd);
+
+        let mut children = cd_obj;
+        children.extend_from_slice(&ecd_obj);
+        let mut file = Vec::new();
+        file.extend_from_slice(&ASF_HEADER_GUID);
+        file.extend_from_slice(&((30 + children.len()) as u64).to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.push(0x01);
+        file.push(0x02);
+        file.extend_from_slice(&children);
+
+        let t = read_asf_tags_from_bytes(&file).expect("ASF tags");
+        assert_eq!(t.title, "Song");
+        assert_eq!(t.artist, "The Band");
+    }
 
     /// Every supported format must show a sample rate and a bitrate in the playlist readout: read
     /// dynamically where the format carries it (MP3/FLAC/the FFmpeg stream info), or filled with an
