@@ -690,6 +690,50 @@ pub(crate) fn repair_mojibake(s: &str) -> String {
     }
 }
 
+/// The three display fields of an ID3v1 trailer.
+struct Id3v1Trailer {
+    title: String,
+    artist: String,
+    album: String,
+}
+
+/// Read the ID3v1 tag from the last 128 bytes of a file, without a full parse.
+/// This is the recovery path for a file lofty cannot parse at all (for example a
+/// malformed ID3v2 frame it rejects, which otherwise discards a valid ID3v1 too).
+/// Fields are fixed-width, null/space padded, ISO-8859-1; `None` when there is no
+/// `TAG` trailer or it carries no title/artist/album.
+fn read_id3v1_trailer(path: &std::path::Path) -> Option<Id3v1Trailer> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    if f.metadata().ok()?.len() < 128 {
+        return None;
+    }
+    f.seek(SeekFrom::End(-128)).ok()?;
+    let mut buf = [0u8; 128];
+    f.read_exact(&mut buf).ok()?;
+    if &buf[0..3] != b"TAG" {
+        return None;
+    }
+    // Decode Latin-1 (byte -> code point), then repair any UTF-8 stored as raw
+    // bytes, matching how the lofty path treats the other tags.
+    let field = |a: usize, b: usize| -> String {
+        let raw = &buf[a..b];
+        let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+        let s: String = raw[..end].iter().map(|&c| c as char).collect();
+        repair_mojibake(s.trim())
+    };
+    let t = Id3v1Trailer {
+        title: field(3, 33),
+        artist: field(33, 63),
+        album: field(63, 93),
+    };
+    if t.title.is_empty() && t.artist.is_empty() && t.album.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
 /// A single track in the playlist with cached metadata.
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -803,6 +847,24 @@ impl Track {
                             self.album = al;
                         }
                     }
+                }
+            }
+        } else {
+            // lofty could not parse the file at all. Some MP3s carry a malformed
+            // ID3v2 frame (for example a bad date/timestamp) that lofty rejects
+            // outright, which discards every tag including a perfectly good ID3v1.
+            // Recover the ID3v1 trailer directly so the playlist shows real
+            // metadata instead of the filename.
+            if let Some(v1) = read_id3v1_trailer(&self.path) {
+                if !v1.title.trim().is_empty() {
+                    self.title = v1.title;
+                    tag_title = true;
+                }
+                if !v1.artist.trim().is_empty() {
+                    self.artist = v1.artist;
+                }
+                if !v1.album.trim().is_empty() {
+                    self.album = v1.album;
                 }
             }
         }
@@ -1674,6 +1736,32 @@ mod tests {
     /// accurate figure where it does not (the synthesized formats render at 44.1 kHz, and lossless
     /// streams get a size/duration estimate). Runs over the local corpus, so it is ignored on CI
     /// where qa-music is absent. Needs the ffmpeg/gme/openmpt/adplug features for the full set.
+    /// Regression: the ID3v1 trailer parser recovers title/artist/album from the
+    /// fixed 128-byte layout. This is the path Track::load uses when lofty fails to
+    /// parse a file outright (for example a malformed ID3v2 frame it rejects), so a
+    /// valid ID3v1 is still read instead of falling back to the filename.
+    #[test]
+    fn id3v1_trailer_parses_the_fixed_layout() {
+        let mut buf = vec![0u8; 128];
+        buf[0..3].copy_from_slice(b"TAG");
+        let put = |b: &mut [u8], off: usize, s: &[u8]| b[off..off + s.len()].copy_from_slice(s);
+        put(&mut buf, 3, b"Let's Wait Awhile");
+        put(&mut buf, 33, b"Janet Jackson");
+        put(&mut buf, 63, b"Design Of A Decade 1986-1996");
+        let p = std::env::temp_dir().join("linamp_id3v1_trailer.bin");
+        std::fs::write(&p, &buf).unwrap();
+
+        let t = read_id3v1_trailer(&p).expect("trailer parsed");
+        assert_eq!(t.title, "Let's Wait Awhile");
+        assert_eq!(t.artist, "Janet Jackson");
+        assert_eq!(t.album, "Design Of A Decade 1986-1996");
+
+        // No TAG trailer -> None.
+        std::fs::write(&p, vec![0u8; 128]).unwrap();
+        assert!(read_id3v1_trailer(&p).is_none());
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// Regression: an MP3 that carries an empty-but-present ID3v2 alongside a
     /// populated ID3v1 must show the ID3v1 title/artist in the playlist, not the
     /// filename. lofty returns the empty ID3v2 as the primary tag, so Track::load
