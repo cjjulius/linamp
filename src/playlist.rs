@@ -1540,11 +1540,20 @@ impl Track {
     }
 
     /// "Artist - Title" when an artist is known, otherwise just the title.
+    ///
+    /// Trailing whitespace on the title and artist is trimmed for display only:
+    /// some tags carry padding spaces (ID3v1 pads to fixed widths, and other
+    /// formats can too), which would otherwise show as stray gaps in the playlist.
+    /// The stored fields keep their original spacing, and the tag editor reads the
+    /// file directly, so it still shows the padding as-is. Applies to every format
+    /// since all of them land in `title`/`artist`.
     pub fn display_name(&self) -> String {
-        if self.artist.trim().is_empty() {
-            self.title.clone()
+        let title = self.title.trim_end();
+        let artist = self.artist.trim_end();
+        if artist.is_empty() {
+            title.to_string()
         } else {
-            format!("{} - {}", self.artist, self.title)
+            format!("{artist} - {title}")
         }
     }
 }
@@ -3005,6 +3014,28 @@ mod tests {
         t.artist = "Band".into();
         t.title = "Hit".into();
         assert_eq!(t.display_name(), "Band - Hit");
+    }
+
+    #[test]
+    fn display_name_trims_trailing_padding() {
+        // Padded tags (ID3v1 fixed widths, and other formats) must not show stray
+        // trailing gaps in the playlist, but the stored fields keep their spacing.
+        let mut t = Track::new(PathBuf::from("x.mp3"));
+        t.artist = "Band  ".into();
+        t.title = "Hit   ".into();
+        assert_eq!(t.display_name(), "Band - Hit");
+        assert_eq!(t.title, "Hit   "); // underlying field unchanged
+
+        // Title-only (no artist) is trimmed too.
+        let mut only = Track::new(PathBuf::from("y.mp3"));
+        only.title = "Song \t ".into();
+        assert_eq!(only.display_name(), "Song");
+
+        // A whitespace-only artist is treated as no artist.
+        let mut ws = Track::new(PathBuf::from("z.mp3"));
+        ws.artist = "   ".into();
+        ws.title = "Solo".into();
+        assert_eq!(ws.display_name(), "Solo");
     }
 
     #[test]
