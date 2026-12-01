@@ -190,6 +190,12 @@ fn style_prefs_panel(
 /// be grown from the bottom-right grip up to twice this in each dimension.
 const PREFS_DEFAULT_SIZE: egui::Vec2 = egui::vec2(520.0, 360.0);
 
+/// The Jump-to-file window's default inner size in points, and its minimum. Like
+/// the other skin-framed dialogs it is resizable from the bottom-right grip, here
+/// between `JUMP_MIN_SIZE` and three times the default in each dimension.
+const JUMP_DEFAULT_SIZE: egui::Vec2 = egui::vec2(360.0, 330.0);
+const JUMP_MIN_SIZE: egui::Vec2 = egui::vec2(240.0, 190.0);
+
 /// Side of the square resize grip at a window's bottom-right corner, at 1x scale.
 const RESIZE_GRIP: f32 = 16.0;
 
@@ -743,6 +749,9 @@ struct WindowGeom {
     /// Preferences window focus, so the app stays "focused" (and the GEN frame stays
     /// active) when Preferences is the frontmost LinAmp window.
     foc_prefs: bool,
+    /// Jump-to-file window focus, same purpose as `foc_prefs`: without it the app
+    /// reads as unfocused while the dialog is frontmost and its title bar dims.
+    foc_jump: bool,
     /// Active window drag, and the playlist resize grab offsets (width, height) px.
     drag: Option<Dragging>,
     resize_pl: Option<egui::Vec2>,
@@ -1026,11 +1035,36 @@ pub struct LinAmpApp {
     status: String,
 }
 
-/// Jump-to-file dialog state: the search query and the highlighted result row.
+/// Jump-to-file dialog state: the search query, the highlighted result row, and
+/// the skin-framed window's own position/size/texture cache (all held here so
+/// closing the dialog, which sets `jump_file` to None, resets them).
 #[derive(Default)]
 struct JumpFile {
     query: String,
     sel: usize,
+    /// Window outer position in egui points; None until the first open anchors it.
+    pos: Option<egui::Pos2>,
+    /// User/grip inner size; None uses `JUMP_DEFAULT_SIZE`.
+    size: Option<egui::Vec2>,
+    /// Resize-grip grab offset while a drag is in progress.
+    resize: Option<egui::Vec2>,
+    /// Cached composed GEN-frame texture and the signature it was built for.
+    tex: Option<egui::TextureHandle>,
+    tex_sig: Option<(String, bool, bool, u32, u32)>,
+    /// True while the title-bar close button is held (armed on press over it).
+    close_armed: bool,
+}
+
+/// A chosen action from the Jump-to-file dialog, applied after the UI closure so
+/// the playlist mutation does not borrow-conflict with the frame rendering. The
+/// `usize` is the target playlist index.
+enum JumpAct {
+    /// Jump to (play) the track now, as Enter / double-click does.
+    Play(usize),
+    /// Move the track to the bottom of the playlist.
+    QueueBottom(usize),
+    /// Move the track to play next, right after the current one.
+    MoveAfter(usize),
 }
 
 /// Parse a time string ("m:ss", "mm:ss" or plain seconds) into seconds.
@@ -1240,6 +1274,7 @@ impl LinAmpApp {
                 foc_pl: false,
                 foc_lib: false,
                 foc_prefs: false,
+                foc_jump: false,
                 drag: None,
                 resize_pl: None,
                 root_last: None,
@@ -2806,120 +2841,475 @@ impl LinAmpApp {
         self.theme.bg
     }
 
-    /// Jump-to-file: type to filter the playlist, Enter/click to play a match.
+    /// Jump-to-file: type to filter the playlist. A skin-framed, resizable dialog
+    /// built from the loaded skin's GEN window exactly like Preferences and the
+    /// Library (flat fallback for skins without GEN art). Enter / "Jump to file"
+    /// plays the match; "Queue file" moves it to the bottom of the playlist; "Move
+    /// after" moves it to play next after the current track; "Close" dismisses with
+    /// no change. Every action closes the dialog.
     fn ui_jump_file(&mut self, ctx: &egui::Context) {
         if self.jump_file.is_none() {
             return;
         }
-        let screen = self.geom.win_pos[0] + egui::vec2(28.0, 28.0);
-        let builder = egui::ViewportBuilder::default()
-            .with_title("LinAmp, Jump to file")
-            .with_position(screen)
-            .with_inner_size(egui::vec2(360.0, 300.0))
-            .with_min_inner_size(egui::vec2(260.0, 160.0))
-            .with_taskbar(false)
-            .with_window_level(self.window_level());
-        let id = egui::ViewportId::from_hash_of("linamp_jumpfile");
-        let mut close = false;
-        let mut play: Option<usize> = None;
-        ctx.show_viewport_immediate(id, builder, |ctx, _| {
-            let (up, down, enter, esc) = ctx.input(|i| {
-                (
-                    i.key_pressed(egui::Key::ArrowUp),
-                    i.key_pressed(egui::Key::ArrowDown),
-                    i.key_pressed(egui::Key::Enter),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
-            egui::CentralPanel::default().show(ctx, |ui| {
-                // Search box (keeps focus for typing).
-                let (q, changed) = {
-                    let jf = self.jump_file.as_mut().unwrap();
-                    ui.label("Jump to file (type to filter - Up/Down + Enter):");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut jf.query)
-                            .hint_text("title / artist / file"),
-                    );
-                    resp.request_focus();
-                    (jf.query.to_lowercase(), resp.changed())
-                };
-                ui.separator();
-
-                // Filter the playlist to matching indices.
-                let filtered: Vec<usize> = self
-                    .playlist
-                    .tracks
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| {
-                        if q.is_empty() {
-                            return true;
-                        }
-                        let hay = format!(
-                            "{} {}",
-                            t.display_name(),
-                            t.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
+        // Anchor near the main window on the first open (clamped on-screen); after
+        // that the window manager owns the position (title-bar drag hands off to
+        // StartDrag) and it is read back from the viewport each frame.
+        let (pos, first_open) = match self.jump_file.as_ref().unwrap().pos {
+            Some(p) => (p, false),
+            None => {
+                let size = self.jump_file.as_ref().unwrap().size.unwrap_or(JUMP_DEFAULT_SIZE);
+                let anchored = self.geom.win_pos[0] + egui::vec2(28.0, 28.0);
+                // Keep the whole window on the virtual desktop on first open.
+                let p = match virtual_desktop_rect(ctx) {
+                    Some(vr) => {
+                        let max_x = (vr.max.x - size.x).max(vr.min.x);
+                        let max_y = (vr.max.y - size.y).max(vr.min.y);
+                        egui::pos2(
+                            anchored.x.clamp(vr.min.x, max_x),
+                            anchored.y.clamp(vr.min.y, max_y),
                         )
-                        .to_lowercase();
-                        hay.contains(&q)
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-
-                // Move the highlight (reset to top when the query changes).
-                let sel = {
-                    let jf = self.jump_file.as_mut().unwrap();
-                    if changed {
-                        jf.sel = 0;
                     }
-                    if filtered.is_empty() {
-                        jf.sel = 0;
-                    } else {
-                        if down {
-                            jf.sel = (jf.sel + 1).min(filtered.len() - 1);
-                        }
-                        if up {
-                            jf.sel = jf.sel.saturating_sub(1);
-                        }
-                        jf.sel = jf.sel.min(filtered.len() - 1);
-                    }
-                    jf.sel
+                    None => anchored,
                 };
+                self.jump_file.as_mut().unwrap().pos = Some(p);
+                (p, true)
+            }
+        };
+        let size = self.jump_file.as_ref().unwrap().size.unwrap_or(JUMP_DEFAULT_SIZE);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("LinAmp, Jump to file")
+            .with_inner_size(size)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_taskbar(false)
+            // Always on top while open (like Preferences), so the title-bar drag
+            // (handed to the window manager via StartDrag) is never fighting another
+            // window coming forward, and the dialog is not buried behind the player.
+            .with_window_level(egui::WindowLevel::AlwaysOnTop);
+        if first_open {
+            builder = builder.with_position(pos);
+        }
+        let id = egui::ViewportId::from_hash_of("linamp_jumpfile");
+        // Frame with the skin's GEN window when the classic skin ships the art;
+        // otherwise a flat skin-coloured title bar, matching Preferences/Library.
+        let gen = self.ui_mode == UiMode::Classic
+            && self.classic.as_ref().map(|c| c.has_gen()).unwrap_or(false);
+        let mut close = false;
+        let mut act: Option<JumpAct> = None;
+        ctx.show_viewport_immediate(id, builder, |ctx, _| {
+            // Track this window's focus so the app stays "focused" (and the GEN frame
+            // keeps its active title bar) while the dialog is frontmost, the same way
+            // Preferences and the Library feed `app_focused`. Read next frame by
+            // `render_classic` (children render after the aggregate is computed).
+            self.geom.foc_jump = ctx
+                .input(|i| i.viewport().focused)
+                .unwrap_or(self.geom.foc_jump);
+            // Read the real outer position back each frame (skip the first, whose
+            // position is the one we just asked for).
+            if !first_open {
+                if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
+                    if let Some(jf) = self.jump_file.as_mut() {
+                        jf.pos = Some(r.min);
+                    }
+                }
+            }
+            if gen {
+                self.ui_jump_gen(ctx, &mut close, &mut act);
+            } else {
+                self.ui_jump_fallback(ctx, &mut close, &mut act);
+            }
+            // Bottom-right resize grip, between the minimum and three times the
+            // default. The size is stored and read by `with_inner_size` next frame
+            // (resizing here instead would leave an unpainted band during the drag).
+            let cur = ctx.screen_rect().size();
+            let grip_col = self.skin_window_bg();
+            let grab_pos = self.jump_file.as_ref().unwrap().pos.unwrap_or(pos);
+            let grip = {
+                let jf = self.jump_file.as_mut().unwrap();
+                resize_grip(
+                    ctx,
+                    egui::Rect::from_min_size(grab_pos, cur),
+                    &mut jf.resize,
+                    JUMP_MIN_SIZE,
+                    JUMP_DEFAULT_SIZE * 3.0,
+                    grip_col,
+                    RESIZE_GRIP,
+                )
+            };
+            if let Some(ns) = grip.size {
+                self.jump_file.as_mut().unwrap().size = Some(ns);
+            }
+            self.apply_base_cursor(ctx, "LinAmp, Jump to file");
+            if grip.active {
+                self.set_resize_cursor(ctx, "LinAmp, Jump to file");
+            }
+            if ctx.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                close = true;
+            }
+        });
+        // Apply the chosen action after the frame so the playlist mutation does not
+        // borrow-conflict with rendering. Every action closes the dialog.
+        if let Some(a) = act {
+            match a {
+                JumpAct::Play(i) => self.play_index(i),
+                JumpAct::QueueBottom(i) => {
+                    let end = self.playlist.tracks.len();
+                    self.move_track(i, end);
+                }
+                JumpAct::MoveAfter(i) => {
+                    let (new_cur, _start, moved) =
+                        reorder_play_next(&mut self.playlist.tracks, self.playlist.current, &[i]);
+                    if moved > 0 {
+                        self.playlist.current = new_cur;
+                        self.sort_key = SortKey::Custom;
+                    }
+                }
+            }
+            close = true;
+        }
+        if close {
+            self.jump_file = None;
+        }
+    }
 
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+    /// Jump-to-file framed by the skin's GEN.BMP window (title bar + caption + side
+    /// walls + bottom bar + close button), mirroring `ui_prefs_gen` /
+    /// `ui_library_gen`. The content is inset into the frame interior.
+    fn ui_jump_gen(&mut self, ctx: &egui::Context, close: &mut bool, act: &mut Option<JumpAct>) {
+        let active = self.geom.app_focused;
+        let (top, right, bottom, left) = classic::ClassicSkin::gen_insets();
+        let (top, right, bottom, left) = (top as f32, right as f32, bottom as f32, left as f32);
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                let full = ui.max_rect();
+                let (w, h) = (full.width().round() as u32, full.height().round() as u32);
+                // Close button (top-right): arm on a press over it, keep the pressed
+                // sprite while held, fire on release only if still over it.
+                let close_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.right() - 20.0, full.top() + 3.0),
+                    egui::pos2(full.right() - 6.0, full.top() + 17.0),
+                );
+                let (p_pressed, p_released, p_down, p_pos) = ui.input(|i| {
+                    (
+                        i.pointer.primary_pressed(),
+                        i.pointer.primary_released(),
+                        i.pointer.primary_down(),
+                        i.pointer.latest_pos(),
+                    )
+                });
+                let over_close = p_pos.is_some_and(|p| close_rect.contains(p));
+                if p_pressed && over_close {
+                    self.jump_file.as_mut().unwrap().close_armed = true;
+                }
+                let armed = self.jump_file.as_ref().unwrap().close_armed;
+                let close_pressed = armed && p_down;
+                if p_released {
+                    if armed && over_close {
+                        *close = true;
+                    }
+                    self.jump_file.as_mut().unwrap().close_armed = false;
+                }
+                // (Re)compose and cache the frame texture, keyed on the draw state.
+                let sig = (self.theme.name.clone(), active, close_pressed, w, h);
+                if self.jump_file.as_ref().unwrap().tex_sig.as_ref() != Some(&sig) {
+                    if let Some(img) = self.classic.as_ref().and_then(|c| {
+                        c.compose_gen_window(w, h, active, close_pressed, "Jump to file")
+                    }) {
+                        let color = egui::ColorImage::from_rgba_unmultiplied(
+                            [w as usize, h as usize],
+                            img.as_raw(),
+                        );
+                        let tex =
+                            ctx.load_texture("jump_gen", color, egui::TextureOptions::NEAREST);
+                        let jf = self.jump_file.as_mut().unwrap();
+                        jf.tex = Some(tex);
+                        jf.tex_sig = Some(sig);
+                    }
+                }
+                if let Some(tex) = self.jump_file.as_ref().unwrap().tex.as_ref() {
+                    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                    ui.painter().image(tex.id(), full, uv, Color32::WHITE);
+                }
+                // Drag the title bar (minus the close corner) to move the window.
+                let drag_rect = egui::Rect::from_min_max(
+                    full.min,
+                    egui::pos2(full.right() - 24.0, full.top() + top),
+                );
+                let dresp = ui.interact(
+                    drag_rect,
+                    ui.id().with("jump_gen_drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if dresp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                // Inset the content into the frame interior.
+                let content = egui::Rect::from_min_max(
+                    egui::pos2(full.left() + left, full.top() + top),
+                    egui::pos2(full.right() - right, full.bottom() - bottom),
+                );
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content), |ui| {
+                    self.ui_jump_body(ctx, ui, close, act);
+                });
+            });
+    }
+
+    /// Jump-to-file framed by a flat skin-coloured title bar and a 2px border, for
+    /// skins without GEN.BMP window art. Mirrors `ui_prefs_fallback`.
+    fn ui_jump_fallback(&mut self, ctx: &egui::Context, close: &mut bool, act: &mut Option<JumpAct>) {
+        let win_bg = self.skin_window_bg();
+        let fill = self.skin_nav_colors().0;
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(fill))
+            .show(ctx, |ui| {
+                self.ui_jump_flat_titlebar(ctx, ui, win_bg, close);
+                self.ui_jump_body(ctx, ui, close, act);
+            });
+        let vr = ctx.screen_rect().shrink(1.0);
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("linamp_jump_border"),
+        ))
+        .rect_stroke(vr, egui::Rounding::same(5.0), egui::Stroke::new(2.0_f32, win_bg));
+    }
+
+    /// The flat fallback title bar: skin window-background colour, caption on the
+    /// left, boxed × on the right; drag it (off the ×) to move the window.
+    fn ui_jump_flat_titlebar(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        win_bg: Color32,
+        close: &mut bool,
+    ) {
+        let (bar, bar_resp) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 20.0),
+            egui::Sense::click_and_drag(),
+        );
+        let txt = crate::skin::contrast_text(win_bg);
+        ui.painter().rect_filled(bar, 0.0, win_bg);
+        ui.painter().text(
+            bar.left_center() + egui::vec2(6.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "Jump to file",
+            egui::FontId::proportional(13.0),
+            txt,
+        );
+        let x_rect = egui::Rect::from_min_size(
+            egui::pos2(bar.right() - 18.0, bar.center().y - 7.0),
+            egui::vec2(14.0, 14.0),
+        );
+        let x_resp = ui.interact(x_rect, ui.id().with("jump_close"), egui::Sense::click());
+        ui.painter()
+            .rect_stroke(x_rect, 2.0, egui::Stroke::new(1.0_f32, txt));
+        ui.painter().text(
+            x_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(13.0),
+            txt,
+        );
+        if x_resp.clicked() {
+            *close = true;
+        }
+        if bar_resp.drag_started() && !x_resp.hovered() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
+    /// The Jump-to-file content: a search field, the filtered result list, and the
+    /// bottom action row. Shared by the GEN frame and the flat fallback. Sets
+    /// `*close` / `*act` for the wrapper to apply after the frame.
+    fn ui_jump_body(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        close: &mut bool,
+        act: &mut Option<JumpAct>,
+    ) {
+        // Pull the result-list palette the same way the Media Library does: the
+        // skin's GENEX Media-Library scheme when the skin ships GEN art, otherwise
+        // the sampled theme palette. These colour only the list; the search field
+        // and the action buttons are left to the global skin theme (black field,
+        // skin-panel buttons), exactly like the Library, instead of being restyled.
+        let gen = if self.ui_mode == UiMode::Classic {
+            self.classic.as_ref().and_then(|c| c.gen_colors())
+        } else {
+            None
+        };
+        let rgb = |c: [u8; 3]| Color32::from_rgb(c[0], c[1], c[2]);
+        let (list_fill, row_col, sel_bg) = if let Some(g) = gen {
+            (rgb(g.item_bg), rgb(g.item_fg), rgb(g.selection))
+        } else {
+            (self.theme.list_bg, self.theme.list_normal, self.theme.list_sel_bg)
+        };
+        let sel_col = skin::contrast_text(sel_bg);
+        // Up/Down move the highlight; Enter jumps. These pass through the search
+        // field harmlessly (a singleline field ignores them), so a plain read is fine.
+        let (up, down, enter) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
+        // Alt-Q/M/J/C mirror the four buttons. The search field has focus, and on
+        // Linux Alt+<letter> both reports the key AND emits the character, so a plain
+        // read would let the field type the letter (the "Alt-C types a C" bug) and
+        // double-handle the key. Consume the key events, and drop any Alt-produced
+        // text, BEFORE the field is built below so it sees neither.
+        let (k_queue, k_move, k_jump, k_close) = ctx.input_mut(|i| {
+            if i.modifiers.alt {
+                i.events.retain(|e| !matches!(e, egui::Event::Text(_)));
+            }
+            (
+                i.consume_key(egui::Modifiers::ALT, egui::Key::Q),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::M),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::J),
+                i.consume_key(egui::Modifiers::ALT, egui::Key::C),
+            )
+        });
+
+        // Search field. Give it focus for typing, but only when nothing else in the
+        // window holds focus: requesting it every frame yanked the caret back while
+        // the user was clicking the list or the buttons. Checked before adding the
+        // field so it reflects last frame's focus.
+        let nothing_focused = ui.memory(|m| m.focused().is_none());
+        let (q, changed) = {
+            let jf = self.jump_file.as_mut().unwrap();
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut jf.query)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("title / artist / file"),
+            );
+            if nothing_focused {
+                resp.request_focus();
+            }
+            (jf.query.to_lowercase(), resp.changed())
+        };
+        ui.add_space(4.0);
+
+        // Filter the playlist to the matching indices.
+        let filtered: Vec<usize> = self
+            .playlist
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| {
+                if q.is_empty() {
+                    return true;
+                }
+                let hay = format!(
+                    "{} {}",
+                    t.display_name(),
+                    t.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
+                )
+                .to_lowercase();
+                hay.contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        // Move the highlight (reset to the top when the query changes).
+        let sel = {
+            let jf = self.jump_file.as_mut().unwrap();
+            if changed {
+                jf.sel = 0;
+            }
+            if filtered.is_empty() {
+                jf.sel = 0;
+            } else {
+                if down {
+                    jf.sel = (jf.sel + 1).min(filtered.len() - 1);
+                }
+                if up {
+                    jf.sel = jf.sel.saturating_sub(1);
+                }
+                jf.sel = jf.sel.min(filtered.len() - 1);
+            }
+            jf.sel
+        };
+        let target = filtered.get(sel).copied();
+
+        // Split the remaining space: the list fills the middle, the button row is
+        // pinned to the bottom.
+        let avail = ui.available_rect_before_wrap();
+        let btn_h = 24.0;
+        let gap = 6.0;
+        let list_rect = egui::Rect::from_min_max(
+            avail.min,
+            egui::pos2(avail.right(), (avail.bottom() - btn_h - gap).max(avail.top())),
+        );
+        let btn_rect = egui::Rect::from_min_max(
+            egui::pos2(avail.left(), (avail.bottom() - btn_h).max(avail.top())),
+            avail.max,
+        );
+
+        // Result list on the skin's list-fill background (like the Library/nav list).
+        ui.painter().rect_filled(list_rect, 2.0, list_fill);
+        let mut new_sel: Option<usize> = None;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(list_rect.shrink(2.0)), |ui| {
+            ui.visuals_mut().selection.bg_fill = sel_bg;
+            ui.visuals_mut().selection.stroke = egui::Stroke::NONE;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
                     for (row, &i) in filtered.iter().enumerate() {
                         let selected = row == sel;
-                        let resp = ui.selectable_label(
-                            selected,
-                            self.playlist.tracks[i].display_name(),
-                        );
+                        let label = egui::RichText::new(self.playlist.tracks[i].display_name())
+                            .color(if selected { sel_col } else { row_col });
+                        let resp = ui.selectable_label(selected, label);
                         if resp.clicked() {
-                            play = Some(i);
+                            new_sel = Some(row);
                         }
                         if resp.double_clicked() {
-                            play = Some(i);
+                            *act = Some(JumpAct::Play(i));
                         }
                         if selected && (up || down) {
                             resp.scroll_to_me(None);
                         }
                     }
                 });
+        });
+        if let Some(r) = new_sel {
+            self.jump_file.as_mut().unwrap().sel = r;
+        }
 
-                if enter && !filtered.is_empty() {
-                    play = Some(filtered[sel]);
-                }
-                if esc || ctx.input(|i| i.viewport().close_requested()) {
-                    close = true;
+        // Bottom action row. The three track actions need a selected target; Close
+        // is always available. Underlined mnemonics are Alt-Q/M/J/C.
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_rect), |ui| {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(target.is_some(), |ui| {
+                    if ui.button(mnem("Queue file", 0)).clicked() {
+                        *act = Some(JumpAct::QueueBottom(target.unwrap()));
+                    }
+                    if ui.button(mnem("Move after", 0)).clicked() {
+                        *act = Some(JumpAct::MoveAfter(target.unwrap()));
+                    }
+                    if ui.button(mnem("Jump to file", 0)).clicked() {
+                        *act = Some(JumpAct::Play(target.unwrap()));
+                    }
+                });
+                if ui.button(mnem("Close", 0)).clicked() {
+                    *close = true;
                 }
             });
-            self.apply_base_cursor(ctx, "LinAmp, Jump to file");
         });
-        if let Some(i) = play {
-            self.play_index(i);
-            close = true;
+
+        // Keyboard: Enter and Alt-J jump, Alt-Q queues, Alt-M moves after current
+        // (all need a selected target); Alt-C closes, mirroring the buttons.
+        if let Some(i) = target {
+            if enter || k_jump {
+                *act = Some(JumpAct::Play(i));
+            } else if k_queue {
+                *act = Some(JumpAct::QueueBottom(i));
+            } else if k_move {
+                *act = Some(JumpAct::MoveAfter(i));
+            }
         }
-        if close {
-            self.jump_file = None;
+        if k_close {
+            *close = true;
         }
     }
 
@@ -3530,6 +3920,9 @@ impl LinAmpApp {
         if !self.prefs_open {
             self.geom.foc_prefs = false;
         }
+        if self.jump_file.is_none() {
+            self.geom.foc_jump = false;
+        }
         // A classic popup menu is part of our app: keep the app considered focused
         // while one is open so the windows stay on their active title bars instead
         // of dimming (the popup is a separate OS window that may take focus).
@@ -3538,6 +3931,7 @@ impl LinAmpApp {
             || self.geom.foc_pl
             || self.geom.foc_lib
             || self.geom.foc_prefs
+            || self.geom.foc_jump
             || self.popups.cur.is_some();
 
         // Root viewport = main window.
