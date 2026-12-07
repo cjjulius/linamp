@@ -42,6 +42,9 @@ pub struct Prefs {
     pub time_remaining: bool,
     /// true = read ID3 tags when files are added; false = lazily as rows are viewed.
     pub tag_on_load: bool,
+    /// true = ask for confirmation before physically removing (trashing) playlist
+    /// files from disk; false = trash them without a prompt.
+    pub confirm_physical_delete: bool,
     /// Path to the skin loaded last; restored on next launch.
     pub last_skin: Option<String>,
     /// true = the Stop action fades out instead of cutting off immediately.
@@ -113,6 +116,9 @@ impl Default for Prefs {
             double_size: false,
             time_remaining: false,
             tag_on_load: true,
+            // Default to confirming before a physical delete, so files are never
+            // trashed by an accidental click.
+            confirm_physical_delete: true,
             last_skin: None,
             fade_on_stop: false,
             fade_on_stop_secs: 2.0,
@@ -470,6 +476,8 @@ mod tests {
         let p = Prefs::default();
         // First launch is 1x (the classic player size) with tag-on-load.
         assert!(!p.double_size && p.tag_on_load);
+        // Physical delete confirms by default, so a stray click never trashes files.
+        assert!(p.confirm_physical_delete);
         assert_eq!(p.scale(), 1.0);
         assert!(p.last_skin.is_none());
         // The Minibrowser defaults to the project repository.
