@@ -49,6 +49,8 @@ pub(super) enum MenuAct {
     Crop,
     RemoveMissing,
     RemoveAll,
+    /// Move the selected file(s) to the OS trash and drop them from the playlist.
+    PhysicalRemove,
     SelectAll,
     SelectNone,
     InvertSelection,
@@ -122,6 +124,8 @@ pub(super) fn fixed_menu_entries(
             let mut v = sorts();
             v.push(it("Randomize list", "", Randomize));
             v.push(it("Reverse list", "", Reverse));
+            v.push(MenuEntry::Sep);
+            v.push(it("Physically remove selected file(s)…", "", PhysicalRemove));
             v
         }
         Popup::PlList => vec![
@@ -146,6 +150,7 @@ pub(super) fn fixed_menu_entries(
             v.push(MenuEntry::Sep);
             v.push(it("Remove", "Del", RemoveSelected));
             v.push(it("Crop (keep selected)", "", Crop));
+            v.push(it("Physically remove file(s)…", "", PhysicalRemove));
             v
         }
         Popup::PlVoid => {
@@ -341,6 +346,7 @@ impl super::LinAmpApp {
                 self.plview.selection.clear();
                 self.player.stop();
             }
+            PhysicalRemove => self.start_physical_remove(),
             SelectAll => self.pl_select_all(),
             SelectNone => self.plview.selection.clear(),
             InvertSelection => self.pl_invert_selection(),
@@ -1145,9 +1151,9 @@ mod tests {
             (Popup::PlAdd, 2, 0),
             (Popup::PlRem, 4, 0),
             (Popup::PlSel, 3, 0),
-            (Popup::PlMisc, 8, 0),
+            (Popup::PlMisc, 9, 1),
             (Popup::PlList, 3, 0),
-            (Popup::PlTrack, 6, 2),
+            (Popup::PlTrack, 7, 2),
             // 14 items and 4 separators. popup_dims used to claim 5 separators
             // while the draw arm drew 4, so this menu rendered ~8px too tall with
             // an empty band; driving both from one list fixes that (the #154 class).
@@ -1171,10 +1177,10 @@ mod tests {
     fn pl_track_gains_mass_edit_row_on_multi_select() {
         // Single-row selection: the base layout (no Mass Edit row).
         let single = fixed_menu_entries(Popup::PlTrack, false, false).unwrap();
-        assert_eq!(count_entries(&single), (6, 2));
+        assert_eq!(count_entries(&single), (7, 2));
         // Multi-row selection: one extra item, the "Mass Edit Tags…" row.
         let multi = fixed_menu_entries(Popup::PlTrack, false, true).unwrap();
-        assert_eq!(count_entries(&multi), (7, 2));
+        assert_eq!(count_entries(&multi), (8, 2));
         assert!(multi.iter().any(|e| matches!(
             e,
             MenuEntry::Item { label, .. } if label.contains("Mass Edit")
