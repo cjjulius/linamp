@@ -398,7 +398,7 @@ impl super::LinAmpApp {
             screen.y = screen.y.clamp(vr.min.y, (vr.max.y - size.y).max(vr.min.y));
         }
         let builder = egui::ViewportBuilder::default()
-            .with_title("LinAmp, File Info")
+            .with_title("File Info")
             .with_position(screen)
             .with_inner_size(size)
             .with_resizable(false)
@@ -445,22 +445,35 @@ impl super::LinAmpApp {
                         ui.set_min_width(624.0);
                         // Read-only but selectable: the user can select the whole path
                         // (Ctrl+A) and copy it (Ctrl+C) to paste into a file manager.
-                        // A single-line field scrolls horizontally rather than
-                        // truncating with an ellipsis, so the full path is always
-                        // reachable. Bound to a per-frame clone so stray edits never
-                        // stick (egui 0.29 has no read-only TextEdit); the saved path
-                        // always comes from ed.path, never this display field.
-                        // Frameless with zero margin so its height matches the old
-                        // label exactly: the window is a fixed, non-resizable size
-                        // (TAG_WINDOW_CHROME), so a taller field would clip the buttons.
-                        let mut shown = ed.info.path.clone();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut shown)
-                                .frame(false)
-                                .margin(egui::Margin::ZERO)
-                                .desired_width(f32::INFINITY)
-                                .text_color(ui.visuals().strong_text_color()),
-                        );
+                        // The path sits in a horizontal ScrollArea, which keeps its
+                        // scroll position when focus moves to a tag field below. A bare
+                        // singleline TextEdit snapped back to the start on blur, which
+                        // lost your place while reading a long name to copy into a tag.
+                        // Sizing the field to the text (not infinite) lets the ScrollArea
+                        // own the horizontal scroll; its scrollbar floats so the box
+                        // height is unchanged (the window is fixed-size, so a taller
+                        // field would clip the buttons). Bound to a per-frame clone so
+                        // stray edits never stick; the saved path always comes from
+                        // ed.path, never this display field.
+                        let box_w = ui.available_width();
+                        let text = ed.info.path.clone();
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let text_w = ui
+                            .fonts(|f| f.layout_no_wrap(text.clone(), font, Color32::WHITE).size().x);
+                        ui.spacing_mut().scroll.floating = true;
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tag_path_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut shown = text.clone();
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut shown)
+                                        .frame(false)
+                                        .margin(egui::Margin::ZERO)
+                                        .desired_width(text_w.max(box_w))
+                                        .text_color(ui.visuals().strong_text_color()),
+                                );
+                            });
                     });
                 ui.add_space(4.0);
 
@@ -814,7 +827,7 @@ impl super::LinAmpApp {
                     cp(&mut ed.v2.comment, &ed.v1.comment);
                 }
             });
-            self.apply_base_cursor(ctx, "LinAmp, File Info");
+            self.apply_base_cursor(ctx, "File Info");
             // Window-close (the title-bar X): discard without saving. Escape is
             // handled at the top of the panel, before the fields can swallow it.
             if ctx.input(|i| i.viewport().close_requested()) {
