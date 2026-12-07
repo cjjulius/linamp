@@ -196,6 +196,21 @@ const PREFS_DEFAULT_SIZE: egui::Vec2 = egui::vec2(520.0, 360.0);
 const JUMP_DEFAULT_SIZE: egui::Vec2 = egui::vec2(360.0, 330.0);
 const JUMP_MIN_SIZE: egui::Vec2 = egui::vec2(240.0, 190.0);
 
+/// Keep a `size`-point window at `pos` fully within the virtual desktop (all
+/// monitors), pulling it left/up when it would spill off the right/bottom but
+/// always keeping the top-left visible. Returns `pos` unchanged when the desktop
+/// bounds are unknown.
+fn clamp_window_onscreen(ctx: &egui::Context, pos: egui::Pos2, size: egui::Vec2) -> egui::Pos2 {
+    match virtual_desktop_rect(ctx) {
+        Some(vr) => {
+            let mx = (vr.max.x - size.x).max(vr.min.x);
+            let my = (vr.max.y - size.y).max(vr.min.y);
+            egui::pos2(pos.x.clamp(vr.min.x, mx), pos.y.clamp(vr.min.y, my))
+        }
+        None => pos,
+    }
+}
+
 /// Side of the square resize grip at a window's bottom-right corner, at 1x scale.
 const RESIZE_GRIP: f32 = 16.0;
 
@@ -1042,12 +1057,21 @@ pub struct LinAmpApp {
 struct JumpFile {
     query: String,
     sel: usize,
+    /// Cached filtered playlist indices and the key they were built for
+    /// (lowercased query + playlist length). The filter is O(playlist) with a
+    /// string build per track, so recomputing it every frame stalled the whole app
+    /// on a large playlist (the EQ animation keeps the app repainting). Rebuild it
+    /// only when the query or the playlist changes.
+    filtered: Vec<usize>,
+    filter_key: Option<(String, usize)>,
     /// Window outer position in egui points; None until the first open anchors it.
     pos: Option<egui::Pos2>,
     /// User/grip inner size; None uses `JUMP_DEFAULT_SIZE`.
     size: Option<egui::Vec2>,
     /// Resize-grip grab offset while a drag is in progress.
     resize: Option<egui::Vec2>,
+    /// Title-bar drag grab offset (cursor minus window position) while moving.
+    drag: Option<egui::Vec2>,
     /// Cached composed GEN-frame texture and the signature it was built for.
     tex: Option<egui::TextureHandle>,
     tex_sig: Option<(String, bool, bool, u32, u32)>,
@@ -2851,34 +2875,26 @@ impl LinAmpApp {
         if self.jump_file.is_none() {
             return;
         }
+        // Double-size (2x) mode scales the whole window like the other windows: the
+        // stored size is the 1x base, the OS window is base * scale.
+        let s = self.scale;
+        let base = self.jump_file.as_ref().unwrap().size.unwrap_or(JUMP_DEFAULT_SIZE);
+        let scaled = base * s;
         // Anchor near the main window on the first open (clamped on-screen); after
         // that the window manager owns the position (title-bar drag hands off to
         // StartDrag) and it is read back from the viewport each frame.
         let (pos, first_open) = match self.jump_file.as_ref().unwrap().pos {
             Some(p) => (p, false),
             None => {
-                let size = self.jump_file.as_ref().unwrap().size.unwrap_or(JUMP_DEFAULT_SIZE);
                 let anchored = self.geom.win_pos[0] + egui::vec2(28.0, 28.0);
-                // Keep the whole window on the virtual desktop on first open.
-                let p = match virtual_desktop_rect(ctx) {
-                    Some(vr) => {
-                        let max_x = (vr.max.x - size.x).max(vr.min.x);
-                        let max_y = (vr.max.y - size.y).max(vr.min.y);
-                        egui::pos2(
-                            anchored.x.clamp(vr.min.x, max_x),
-                            anchored.y.clamp(vr.min.y, max_y),
-                        )
-                    }
-                    None => anchored,
-                };
+                let p = clamp_window_onscreen(ctx, anchored, scaled);
                 self.jump_file.as_mut().unwrap().pos = Some(p);
                 (p, true)
             }
         };
-        let size = self.jump_file.as_ref().unwrap().size.unwrap_or(JUMP_DEFAULT_SIZE);
         let mut builder = egui::ViewportBuilder::default()
             .with_title("LinAmp, Jump to file")
-            .with_inner_size(size)
+            .with_inner_size(scaled)
             .with_decorations(false)
             .with_resizable(false)
             .with_taskbar(false)
@@ -2904,13 +2920,16 @@ impl LinAmpApp {
             self.geom.foc_jump = ctx
                 .input(|i| i.viewport().focused)
                 .unwrap_or(self.geom.foc_jump);
-            // Read the real outer position back each frame (skip the first, whose
-            // position is the one we just asked for).
+            // The app owns the position (title-bar drag moves it directly, like the
+            // Library). Keep it on the virtual desktop: if it has drifted off (grown
+            // past the edge in 2x, say), clamp and move the OS window back on-screen.
+            // The drag handler also clamps, so a normal drag never triggers this.
             if !first_open {
-                if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
-                    if let Some(jf) = self.jump_file.as_mut() {
-                        jf.pos = Some(r.min);
-                    }
+                let cur = self.jump_file.as_ref().unwrap().pos.unwrap_or(pos);
+                let clamped = clamp_window_onscreen(ctx, cur, scaled);
+                if clamped != cur {
+                    self.jump_file.as_mut().unwrap().pos = Some(clamped);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped));
                 }
             }
             if gen {
@@ -2930,14 +2949,15 @@ impl LinAmpApp {
                     ctx,
                     egui::Rect::from_min_size(grab_pos, cur),
                     &mut jf.resize,
-                    JUMP_MIN_SIZE,
-                    JUMP_DEFAULT_SIZE * 3.0,
+                    JUMP_MIN_SIZE * s,
+                    JUMP_DEFAULT_SIZE * 3.0 * s,
                     grip_col,
-                    RESIZE_GRIP,
+                    RESIZE_GRIP * s,
                 )
             };
             if let Some(ns) = grip.size {
-                self.jump_file.as_mut().unwrap().size = Some(ns);
+                // Store the 1x base size (the grip reports the scaled size).
+                self.jump_file.as_mut().unwrap().size = Some(ns / s);
             }
             self.apply_base_cursor(ctx, "LinAmp, Jump to file");
             if grip.active {
@@ -2972,23 +2992,66 @@ impl LinAmpApp {
         }
     }
 
+    /// App-driven title-bar drag, mirroring the Library's `handle_lib_drag`: track
+    /// the cursor and set the window position directly, instead of handing off to the
+    /// window manager with StartDrag (which depended on a focus-raise and dropped the
+    /// first click, making the grab flaky). Clamps to the virtual desktop.
+    fn handle_jump_drag(&mut self, ctx: &egui::Context, resp: &egui::Response) {
+        let scaled = self.jump_file.as_ref().map(|j| j.size.unwrap_or(JUMP_DEFAULT_SIZE)).unwrap_or(JUMP_DEFAULT_SIZE)
+            * self.scale;
+        if resp.drag_started() {
+            if let Some(g) = global_cursor_points(ctx) {
+                let cur = self.jump_file.as_ref().and_then(|j| j.pos).unwrap_or(g);
+                if let Some(j) = self.jump_file.as_mut() {
+                    j.drag = Some(g - cur);
+                }
+            }
+        }
+        if resp.dragged() {
+            let grab = self.jump_file.as_ref().and_then(|j| j.drag);
+            if let (Some(g), Some(grab)) = (global_cursor_points(ctx), grab) {
+                let p = clamp_window_onscreen(ctx, g - grab, scaled);
+                if let Some(j) = self.jump_file.as_mut() {
+                    j.pos = Some(p);
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(p));
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(j) = self.jump_file.as_mut() {
+                j.drag = None;
+            }
+        }
+    }
+
     /// Jump-to-file framed by the skin's GEN.BMP window (title bar + caption + side
     /// walls + bottom bar + close button), mirroring `ui_prefs_gen` /
     /// `ui_library_gen`. The content is inset into the frame interior.
     fn ui_jump_gen(&mut self, ctx: &egui::Context, close: &mut bool, act: &mut Option<JumpAct>) {
         let active = self.geom.app_focused;
+        // In 2x the frame is composed at the 1x pixel size and upscaled into the
+        // (scaled) window, exactly like the Library: insets and hit-boxes scale with s.
+        let s = self.scale;
         let (top, right, bottom, left) = classic::ClassicSkin::gen_insets();
-        let (top, right, bottom, left) = (top as f32, right as f32, bottom as f32, left as f32);
+        let (top, right, bottom, left) = (
+            top as f32 * s,
+            right as f32 * s,
+            bottom as f32 * s,
+            left as f32 * s,
+        );
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
             .show(ctx, |ui| {
                 let full = ui.max_rect();
-                let (w, h) = (full.width().round() as u32, full.height().round() as u32);
+                // Compose the frame at the unscaled (1x) pixel size; it is drawn to the
+                // scaled window rect and nearest-upscaled from there.
+                let base = full.size() / s;
+                let (w, h) = (base.x.round() as u32, base.y.round() as u32);
                 // Close button (top-right): arm on a press over it, keep the pressed
                 // sprite while held, fire on release only if still over it.
                 let close_rect = egui::Rect::from_min_max(
-                    egui::pos2(full.right() - 20.0, full.top() + 3.0),
-                    egui::pos2(full.right() - 6.0, full.top() + 17.0),
+                    egui::pos2(full.right() - 20.0 * s, full.top() + 3.0 * s),
+                    egui::pos2(full.right() - 6.0 * s, full.top() + 17.0 * s),
                 );
                 let (p_pressed, p_released, p_down, p_pos) = ui.input(|i| {
                     (
@@ -3034,16 +3097,14 @@ impl LinAmpApp {
                 // Drag the title bar (minus the close corner) to move the window.
                 let drag_rect = egui::Rect::from_min_max(
                     full.min,
-                    egui::pos2(full.right() - 24.0, full.top() + top),
+                    egui::pos2(full.right() - 24.0 * s, full.top() + top),
                 );
                 let dresp = ui.interact(
                     drag_rect,
                     ui.id().with("jump_gen_drag"),
                     egui::Sense::click_and_drag(),
                 );
-                if dresp.drag_started() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                }
+                self.handle_jump_drag(ctx, &dresp);
                 // Inset the content into the frame interior.
                 let content = egui::Rect::from_min_max(
                     egui::pos2(full.left() + left, full.top() + top),
@@ -3083,22 +3144,23 @@ impl LinAmpApp {
         win_bg: Color32,
         close: &mut bool,
     ) {
+        let s = self.scale;
         let (bar, bar_resp) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 20.0),
+            egui::vec2(ui.available_width(), 20.0 * s),
             egui::Sense::click_and_drag(),
         );
         let txt = crate::skin::contrast_text(win_bg);
         ui.painter().rect_filled(bar, 0.0, win_bg);
         ui.painter().text(
-            bar.left_center() + egui::vec2(6.0, 0.0),
+            bar.left_center() + egui::vec2(6.0 * s, 0.0),
             egui::Align2::LEFT_CENTER,
             "Jump to file",
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(13.0 * s),
             txt,
         );
         let x_rect = egui::Rect::from_min_size(
-            egui::pos2(bar.right() - 18.0, bar.center().y - 7.0),
-            egui::vec2(14.0, 14.0),
+            egui::pos2(bar.right() - 18.0 * s, bar.center().y - 7.0 * s),
+            egui::vec2(14.0 * s, 14.0 * s),
         );
         let x_resp = ui.interact(x_rect, ui.id().with("jump_close"), egui::Sense::click());
         ui.painter()
@@ -3107,14 +3169,14 @@ impl LinAmpApp {
             x_rect.center(),
             egui::Align2::CENTER_CENTER,
             "×",
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(13.0 * s),
             txt,
         );
         if x_resp.clicked() {
             *close = true;
         }
-        if bar_resp.drag_started() && !x_resp.hovered() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        if !x_resp.hovered() {
+            self.handle_jump_drag(ctx, &bar_resp);
         }
     }
 
@@ -3128,6 +3190,19 @@ impl LinAmpApp {
         close: &mut bool,
         act: &mut Option<JumpAct>,
     ) {
+        // Scale the interior widgets with the double-size setting, like the Library,
+        // so text, spacing and controls grow with the window in 2x mode.
+        let s = self.scale;
+        if (s - 1.0).abs() > 0.01 {
+            let st = ui.style_mut();
+            for f in st.text_styles.values_mut() {
+                f.size *= s;
+            }
+            st.spacing.item_spacing *= s;
+            st.spacing.button_padding *= s;
+            st.spacing.interact_size *= s;
+            st.spacing.scroll.bar_width *= s;
+        }
         // Pull the result-list palette the same way the Media Library does: the
         // skin's GENEX Media-Library scheme when the skin ships GEN art, otherwise
         // the sampled theme palette. These colour only the list; the search field
@@ -3190,52 +3265,64 @@ impl LinAmpApp {
         };
         ui.add_space(4.0);
 
-        // Filter the playlist to the matching indices.
-        let filtered: Vec<usize> = self
-            .playlist
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                if q.is_empty() {
-                    return true;
-                }
-                let hay = format!(
-                    "{} {}",
-                    t.display_name(),
-                    t.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
-                )
-                .to_lowercase();
-                hay.contains(&q)
-            })
-            .map(|(i, _)| i)
-            .collect();
+        // Rebuild the filtered index list only when the query or the playlist
+        // changed; otherwise reuse the cache. Rebuilding every frame (a string build
+        // per track) stalled the whole app on a large playlist, since the EQ
+        // animation keeps it repainting continuously.
+        let len = self.playlist.tracks.len();
+        let stale = self.jump_file.as_ref().unwrap().filter_key.as_ref()
+            != Some(&(q.clone(), len));
+        if stale {
+            let filtered: Vec<usize> = self
+                .playlist
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    let hay = format!(
+                        "{} {}",
+                        t.display_name(),
+                        t.path.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()
+                    )
+                    .to_lowercase();
+                    hay.contains(&q)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let jf = self.jump_file.as_mut().unwrap();
+            jf.filtered = filtered;
+            jf.filter_key = Some((q.clone(), len));
+        }
 
         // Move the highlight (reset to the top when the query changes).
-        let sel = {
+        let (sel, n) = {
             let jf = self.jump_file.as_mut().unwrap();
+            let n = jf.filtered.len();
             if changed {
                 jf.sel = 0;
             }
-            if filtered.is_empty() {
+            if n == 0 {
                 jf.sel = 0;
             } else {
                 if down {
-                    jf.sel = (jf.sel + 1).min(filtered.len() - 1);
+                    jf.sel = (jf.sel + 1).min(n - 1);
                 }
                 if up {
                     jf.sel = jf.sel.saturating_sub(1);
                 }
-                jf.sel = jf.sel.min(filtered.len() - 1);
+                jf.sel = jf.sel.min(n - 1);
             }
-            jf.sel
+            (jf.sel, n)
         };
-        let target = filtered.get(sel).copied();
+        let target = self.jump_file.as_ref().unwrap().filtered.get(sel).copied();
 
         // Split the remaining space: the list fills the middle, the button row is
         // pinned to the bottom.
         let avail = ui.available_rect_before_wrap();
-        let btn_h = 24.0;
+        let btn_h = ui.spacing().interact_size.y.max(22.0);
         let gap = 6.0;
         let list_rect = egui::Rect::from_min_max(
             avail.min,
@@ -3247,30 +3334,38 @@ impl LinAmpApp {
         );
 
         // Result list on the skin's list-fill background (like the Library/nav list).
+        // Virtualised with show_rows: only the visible rows are built, so a 30k-track
+        // playlist does not lay out 30k widgets per frame.
         ui.painter().rect_filled(list_rect, 2.0, list_fill);
         let mut new_sel: Option<usize> = None;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(list_rect.shrink(2.0)), |ui| {
             ui.visuals_mut().selection.bg_fill = sel_bg;
             ui.visuals_mut().selection.stroke = egui::Stroke::NONE;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (row, &i) in filtered.iter().enumerate() {
-                        let selected = row == sel;
-                        let label = egui::RichText::new(self.playlist.tracks[i].display_name())
-                            .color(if selected { sel_col } else { row_col });
-                        let resp = ui.selectable_label(selected, label);
-                        if resp.clicked() {
-                            new_sel = Some(row);
-                        }
-                        if resp.double_clicked() {
-                            *act = Some(JumpAct::Play(i));
-                        }
-                        if selected && (up || down) {
-                            resp.scroll_to_me(None);
-                        }
+            let row_h =
+                ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().button_padding.y * 2.0;
+            let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            // Keep the highlighted row in view after keyboard navigation (show_rows
+            // doesn't render off-screen rows, so scroll_to_me can't reach them).
+            if (up || down) && n > 0 {
+                let visible = (list_rect.height() / row_h).floor().max(1.0);
+                let off = ((sel as f32) - visible / 2.0).max(0.0) * row_h;
+                scroll = scroll.vertical_scroll_offset(off);
+            }
+            scroll.show_rows(ui, row_h, n, |ui, range| {
+                for row in range {
+                    let i = self.jump_file.as_ref().unwrap().filtered[row];
+                    let selected = row == sel;
+                    let label = egui::RichText::new(self.playlist.tracks[i].display_name())
+                        .color(if selected { sel_col } else { row_col });
+                    let resp = ui.selectable_label(selected, label);
+                    if resp.clicked() {
+                        new_sel = Some(row);
                     }
-                });
+                    if resp.double_clicked() {
+                        *act = Some(JumpAct::Play(i));
+                    }
+                }
+            });
         });
         if let Some(r) = new_sel {
             self.jump_file.as_mut().unwrap().sel = r;
