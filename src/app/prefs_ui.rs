@@ -750,8 +750,8 @@ impl super::LinAmpApp {
         });
         Self::pref_section(ui, "Physically removing files", |ui| {
             let mut confirm = self.prefs.confirm_physical_delete;
-            ui.radio_value(&mut confirm, true, "Confirm before moving files to the Trash");
-            ui.radio_value(&mut confirm, false, "Remove without confirming");
+            ui.radio_value(&mut confirm, true, "Confirm before removing");
+            ui.radio_value(&mut confirm, false, "No confirmation");
             if confirm != self.prefs.confirm_physical_delete {
                 self.prefs.confirm_physical_delete = confirm;
                 self.prefs.save();
