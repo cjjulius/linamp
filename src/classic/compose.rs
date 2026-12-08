@@ -524,13 +524,20 @@ fn blit_gen_title(dst: &mut RgbaImage, g: &RgbaImage, title: &str, active: bool)
             0
         }
     };
-    // Net horizontal space each char consumes: kern + inked width + tracking (a space
-    // is a fixed width). Used for both centring and drawing so the two cannot diverge.
+    // A per-letter trailing-space trim: some base-skin glyphs leave the right side of
+    // their inked cell empty, so the even metric gap reads as too wide after them.
+    // The capital J's hook clears its whole top-right, leaving an optical hole before
+    // the next letter; pull everything after it one pixel closer. Fallback-only (a
+    // skin with its own measured font is already tight) and keyed on a letter no other
+    // general-window caption uses, so the Library/Preferences title bars are untouched.
+    let trail = |c: char| -> i32 { if fallback && c == 'J' { -1 } else { 0 } };
+    // Net horizontal space each char consumes: kern + inked width + tracking + trail (a
+    // space is a fixed width). Used for both centring and drawing so they cannot diverge.
     let advance = |c: char| -> i32 {
         if c == ' ' {
             GEN_SPACE_W as i32
         } else {
-            kern(c) + ink(c).map(|(f, l)| (l - f + 1 + GEN_TRACKING) as i32).unwrap_or(0)
+            kern(c) + ink(c).map(|(f, l)| (l - f + 1 + GEN_TRACKING) as i32 + trail(c)).unwrap_or(0)
         }
     };
     let total = (up.chars().map(advance).sum::<i32>() - GEN_TRACKING as i32).max(0) as u32;
@@ -548,7 +555,7 @@ fn blit_gen_title(dst: &mut RgbaImage, g: &RgbaImage, title: &str, active: bool)
             let w = l - f + 1;
             let dx = x + kern(c);
             blit_keyed(dst, g, dx, ty as i32, f, fy, w, GEN_FONT_H, key);
-            x = dx + (w + GEN_TRACKING) as i32;
+            x = dx + (w + GEN_TRACKING) as i32 + trail(c);
         }
     }
 }
