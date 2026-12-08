@@ -125,7 +125,7 @@ pub(super) fn fixed_menu_entries(
             v.push(it("Randomize list", "", Randomize));
             v.push(it("Reverse list", "", Reverse));
             v.push(MenuEntry::Sep);
-            v.push(it("Physically remove selected file(s)…", "", PhysicalRemove));
+            v.push(it("Physically remove file(s)…", "", PhysicalRemove));
             v
         }
         Popup::PlList => vec![

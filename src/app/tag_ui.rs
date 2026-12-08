@@ -443,36 +443,76 @@ impl super::LinAmpApp {
                     .fill(ui.visuals().extreme_bg_color)
                     .show(ui, |ui| {
                         ui.set_min_width(624.0);
-                        // Read-only but selectable: the user can select the whole path
-                        // (Ctrl+A) and copy it (Ctrl+C) to paste into a file manager.
-                        // The path sits in a horizontal ScrollArea, which keeps its
-                        // scroll position when focus moves to a tag field below. A bare
-                        // singleline TextEdit snapped back to the start on blur, which
-                        // lost your place while reading a long name to copy into a tag.
-                        // Sizing the field to the text (not infinite) lets the ScrollArea
-                        // own the horizontal scroll; its scrollbar floats so the box
-                        // height is unchanged (the window is fixed-size, so a taller
-                        // field would clip the buttons). Bound to a per-frame clone so
-                        // stray edits never stick; the saved path always comes from
-                        // ed.path, never this display field.
-                        let box_w = ui.available_width();
-                        let text = ed.info.path.clone();
-                        let font = egui::TextStyle::Body.resolve(ui.style());
-                        let text_w = ui
-                            .fonts(|f| f.layout_no_wrap(text.clone(), font, Color32::WHITE).size().x);
-                        ui.spacing_mut().scroll.floating = true;
+                        // The path is a selectable label inside a horizontal ScrollArea,
+                        // not a TextEdit. A singleline TextEdit runs its OWN internal
+                        // scroll that follows the caret and snaps back to the start the
+                        // moment focus moves to a tag field, losing your place (egui keeps
+                        // that offset private, so it can't be pinned). The label behaves
+                        // the way the classic player's field did: click in the box and
+                        // drag the selection toward an edge to reveal the rest; the view
+                        // scrolls only while the selection cursor is pushed off the end,
+                        // and the ScrollArea keeps that position when the drag is released
+                        // or focus moves to a tag field. The whole path stays selectable
+                        // so it (or a part) can be copied into a tag below. The scrollbar
+                        // is hidden so it never covers the text; Extend stops the label
+                        // wrapping so it scrolls horizontally.
+                        let path = ed.info.path.clone();
                         egui::ScrollArea::horizontal()
                             .id_salt("tag_path_scroll")
-                            .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                let mut shown = text.clone();
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut shown)
-                                        .frame(false)
-                                        .margin(egui::Margin::ZERO)
-                                        .desired_width(text_w.max(box_w))
-                                        .text_color(ui.visuals().strong_text_color()),
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&path)
+                                            .color(ui.visuals().strong_text_color()),
+                                    )
+                                    .selectable(true)
+                                    .wrap_mode(egui::TextWrapMode::Extend),
                                 );
+                                // Right-click to copy the whole path or just the file
+                                // name, in addition to selecting a part and Ctrl+C.
+                                resp.context_menu(|ui| {
+                                    if ui.button("Copy").clicked() {
+                                        ui.ctx().copy_text(path.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Copy file name").clicked() {
+                                        let name = std::path::Path::new(&path)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| path.clone());
+                                        ui.ctx().copy_text(name);
+                                        ui.close_menu();
+                                    }
+                                });
+                                // Auto-scroll while drag-selecting at an edge. A label's
+                                // caret can't move past the visible edge on its own, so a
+                                // bare label never revealed the hidden part of the path;
+                                // nudging the scroll while the pointer is held at an edge
+                                // reveals more and drags the selection onto it, the way a
+                                // text field does. Negative delta reveals text to the
+                                // right. The scroll position persists on release.
+                                if resp.is_pointer_button_down_on() {
+                                    if let Some(p) = ui.ctx().pointer_latest_pos() {
+                                        let vp = ui.clip_rect();
+                                        let edge = 24.0;
+                                        let speed = 12.0;
+                                        let dx = if p.x > vp.right() - edge {
+                                            -speed
+                                        } else if p.x < vp.left() + edge {
+                                            speed
+                                        } else {
+                                            0.0
+                                        };
+                                        if dx != 0.0 {
+                                            ui.scroll_with_delta(egui::vec2(dx, 0.0));
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
                             });
                     });
                 ui.add_space(4.0);
