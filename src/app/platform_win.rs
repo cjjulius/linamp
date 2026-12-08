@@ -1006,7 +1006,7 @@ pub(crate) fn set_windows_topmost(on: bool) {
             "LinAmp Playlist",
             "LinAmp Library",
             "LinAmp Preferences",
-            "LinAmp, File Info",
+            "File Info",
             "LinAmp, Minibrowser",
         ] {
             win_set_window_topmost(title, on);

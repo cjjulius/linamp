@@ -398,7 +398,7 @@ impl super::LinAmpApp {
             screen.y = screen.y.clamp(vr.min.y, (vr.max.y - size.y).max(vr.min.y));
         }
         let builder = egui::ViewportBuilder::default()
-            .with_title("LinAmp, File Info")
+            .with_title("File Info")
             .with_position(screen)
             .with_inner_size(size)
             .with_resizable(false)
@@ -443,24 +443,77 @@ impl super::LinAmpApp {
                     .fill(ui.visuals().extreme_bg_color)
                     .show(ui, |ui| {
                         ui.set_min_width(624.0);
-                        // Read-only but selectable: the user can select the whole path
-                        // (Ctrl+A) and copy it (Ctrl+C) to paste into a file manager.
-                        // A single-line field scrolls horizontally rather than
-                        // truncating with an ellipsis, so the full path is always
-                        // reachable. Bound to a per-frame clone so stray edits never
-                        // stick (egui 0.29 has no read-only TextEdit); the saved path
-                        // always comes from ed.path, never this display field.
-                        // Frameless with zero margin so its height matches the old
-                        // label exactly: the window is a fixed, non-resizable size
-                        // (TAG_WINDOW_CHROME), so a taller field would clip the buttons.
-                        let mut shown = ed.info.path.clone();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut shown)
-                                .frame(false)
-                                .margin(egui::Margin::ZERO)
-                                .desired_width(f32::INFINITY)
-                                .text_color(ui.visuals().strong_text_color()),
-                        );
+                        // The path is a selectable label inside a horizontal ScrollArea,
+                        // not a TextEdit. A singleline TextEdit runs its OWN internal
+                        // scroll that follows the caret and snaps back to the start the
+                        // moment focus moves to a tag field, losing your place (egui keeps
+                        // that offset private, so it can't be pinned). The label behaves
+                        // the way the classic player's field did: click in the box and
+                        // drag the selection toward an edge to reveal the rest; the view
+                        // scrolls only while the selection cursor is pushed off the end,
+                        // and the ScrollArea keeps that position when the drag is released
+                        // or focus moves to a tag field. The whole path stays selectable
+                        // so it (or a part) can be copied into a tag below. The scrollbar
+                        // is hidden so it never covers the text; Extend stops the label
+                        // wrapping so it scrolls horizontally.
+                        let path = ed.info.path.clone();
+                        egui::ScrollArea::horizontal()
+                            .id_salt("tag_path_scroll")
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            )
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&path)
+                                            .color(ui.visuals().strong_text_color()),
+                                    )
+                                    .selectable(true)
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                // Right-click to copy the whole path or just the file
+                                // name, in addition to selecting a part and Ctrl+C.
+                                resp.context_menu(|ui| {
+                                    if ui.button("Copy").clicked() {
+                                        ui.ctx().copy_text(path.clone());
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Copy file name").clicked() {
+                                        let name = std::path::Path::new(&path)
+                                            .file_name()
+                                            .map(|s| s.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| path.clone());
+                                        ui.ctx().copy_text(name);
+                                        ui.close_menu();
+                                    }
+                                });
+                                // Auto-scroll while drag-selecting at an edge. A label's
+                                // caret can't move past the visible edge on its own, so a
+                                // bare label never revealed the hidden part of the path;
+                                // nudging the scroll while the pointer is held at an edge
+                                // reveals more and drags the selection onto it, the way a
+                                // text field does. Negative delta reveals text to the
+                                // right. The scroll position persists on release.
+                                if resp.is_pointer_button_down_on() {
+                                    if let Some(p) = ui.ctx().pointer_latest_pos() {
+                                        let vp = ui.clip_rect();
+                                        let edge = 24.0;
+                                        let speed = 12.0;
+                                        let dx = if p.x > vp.right() - edge {
+                                            -speed
+                                        } else if p.x < vp.left() + edge {
+                                            speed
+                                        } else {
+                                            0.0
+                                        };
+                                        if dx != 0.0 {
+                                            ui.scroll_with_delta(egui::vec2(dx, 0.0));
+                                            ui.ctx().request_repaint();
+                                        }
+                                    }
+                                }
+                            });
                     });
                 ui.add_space(4.0);
 
@@ -814,7 +867,7 @@ impl super::LinAmpApp {
                     cp(&mut ed.v2.comment, &ed.v1.comment);
                 }
             });
-            self.apply_base_cursor(ctx, "LinAmp, File Info");
+            self.apply_base_cursor(ctx, "File Info");
             // Window-close (the title-bar X): discard without saving. Escape is
             // handled at the top of the panel, before the fields can swallow it.
             if ctx.input(|i| i.viewport().close_requested()) {

@@ -225,6 +225,93 @@ impl super::LinAmpApp {
         self.status = format!("{} track(s) in playlist.", self.playlist.len());
     }
 
+    /// "Physically remove file(s)": move the selected playlist file(s) to the OS
+    /// trash and drop them from the list. Confirms first (a native yes/no, like the
+    /// classic player's warning) unless the Playlist preference turns that off. Acts
+    /// on the selection, or the right-clicked row when nothing is selected; CD tracks
+    /// and stream URLs have no file on disk and are skipped.
+    pub(super) fn start_physical_remove(&mut self) {
+        let rows: Vec<usize> = if self.plview.selection.is_empty() {
+            self.plview.ctx_row.into_iter().collect()
+        } else {
+            let mut v: Vec<usize> = self.plview.selection.iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        let paths: Vec<std::path::PathBuf> = rows
+            .into_iter()
+            .filter_map(|i| self.playlist.tracks.get(i))
+            .map(|t| t.path.clone())
+            .filter(|p| {
+                // Only real local files: skip CD pseudo-paths and stream URLs, and
+                // anything no longer on disk.
+                !p.to_string_lossy().contains("://") && p.is_file()
+            })
+            .collect();
+        if paths.is_empty() {
+            self.status = "No files to physically remove.".into();
+            return;
+        }
+        if self.prefs.confirm_physical_delete {
+            let msg = format!(
+                "Using this command will move the {} selected file(s)\n\
+                 to the Trash. Are you SURE you want to do this?",
+                paths.len()
+            );
+            let confirmed = self.pick_dialog(|| {
+                rfd::MessageDialog::new()
+                    .set_title("LinAmp")
+                    .set_description(&msg)
+                    .set_level(rfd::MessageLevel::Warning)
+                    .set_buttons(rfd::MessageButtons::YesNo)
+                    .show()
+                    == rfd::MessageDialogResult::Yes
+            });
+            if !confirmed {
+                return;
+            }
+        }
+        self.physically_delete(paths);
+    }
+
+    /// Move `paths` to the OS trash and remove the trashed ones from the playlist,
+    /// preserving the current track by path (stopping playback if it was trashed).
+    pub(super) fn physically_delete(&mut self, paths: Vec<std::path::PathBuf>) {
+        let cur_path = self.playlist.current_track().map(|t| t.path.clone());
+        let mut trashed: Vec<std::path::PathBuf> = Vec::new();
+        let mut failed = 0usize;
+        for p in &paths {
+            match trash::delete(p) {
+                Ok(()) => trashed.push(p.clone()),
+                Err(_) => failed += 1,
+            }
+        }
+        if trashed.is_empty() {
+            self.status = format!("Could not remove {failed} file(s).");
+            return;
+        }
+        // Stop playback if the playing track was trashed.
+        let cur_trashed = cur_path.as_ref().is_some_and(|p| trashed.contains(p));
+        if cur_trashed {
+            self.player.stop();
+            self.playlist.current = None;
+        }
+        self.playlist.tracks.retain(|t| !trashed.contains(&t.path));
+        self.plview.selection.clear();
+        self.plview.anchor = None;
+        self.plview.lead = None;
+        // Re-find the surviving current track by path (None if it was trashed).
+        self.playlist.current = cur_path
+            .filter(|_| !cur_trashed)
+            .and_then(|p| self.playlist.tracks.iter().position(|t| t.path == p));
+        self.plview.first = self.plview.first.min(self.playlist.len().saturating_sub(1));
+        self.status = if failed > 0 {
+            format!("Moved {} file(s) to Trash ({failed} failed).", trashed.len())
+        } else {
+            format!("Moved {} file(s) to Trash.", trashed.len())
+        };
+    }
+
     pub(super) fn pl_colors(&self) -> classic::PlColors {
         let c = |x: Color32| [x.r(), x.g(), x.b()];
         classic::PlColors {

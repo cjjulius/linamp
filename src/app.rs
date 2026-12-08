@@ -3983,7 +3983,7 @@ impl LinAmpApp {
             "LinAmp Playlist",
             "LinAmp Library",
             "LinAmp Preferences",
-            "LinAmp, File Info",
+            "File Info",
             "LinAmp, Jump to file",
             "LinAmp, Jump to time",
             "LinAmp Menu",

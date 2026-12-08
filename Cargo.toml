@@ -14,6 +14,9 @@ rodio = { version = "0.20", default-features = false }
 lofty = "0.21"
 rfd = "0.15"
 walkdir = "2"
+# Move files to the OS trash/recycle bin for "Physically remove file(s)" so a
+# deletion is recoverable rather than an unlink.
+trash = "5.4"
 anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 dirs = "5"
