@@ -13,7 +13,13 @@
 set -eu
 
 GME_VERSION=0.6.3
-GME_SHA256=626e8a104e0dadd10ef6519a67aca880c7b40f81471659f1935b61754e12fc7b
+# Source the pristine upstream tarball from Debian's package mirror. The original
+# home (bitbucket.org/mpyne/game-music-emu/downloads) was retired and now returns
+# HTTP 410, which broke every build. deb.debian.org is a CDN-backed, long-lived
+# mirror; its .orig tarball is the same source repacked, so the SHA256 differs from
+# the old bitbucket download but the extracted tree (game-music-emu-0.6.3/) and the
+# build are identical.
+GME_SHA256=4c5a7614acaea44e5cb1423817d2889deb82674ddbc4e3e1291614304b86fca0
 OUT="${1:-$PWD/build/gme-min}"
 
 if ls "$OUT"/lib/libgme.so* >/dev/null 2>&1; then
@@ -26,7 +32,7 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 
 echo "==> Fetching game-music-emu $GME_VERSION source" >&2
-curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o gme.tar.gz "https://bitbucket.org/mpyne/game-music-emu/downloads/game-music-emu-${GME_VERSION}.tar.gz"
+curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o gme.tar.gz "https://deb.debian.org/debian/pool/main/g/game-music-emu/game-music-emu_${GME_VERSION}.orig.tar.gz"
 echo "$GME_SHA256  gme.tar.gz" | sha256sum -c -
 tar xzf gme.tar.gz
 cd "game-music-emu-${GME_VERSION}"

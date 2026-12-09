@@ -36,7 +36,11 @@ $ErrorActionPreference = 'Stop'
 $ZLIB_VERSION = '1.3.1'
 $ZLIB_SHA256  = '9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23'
 $GME_VERSION  = '0.6.3'
-$GME_SHA256   = '626e8a104e0dadd10ef6519a67aca880c7b40f81471659f1935b61754e12fc7b'
+# Sourced from Debian's package mirror: the original bitbucket downloads home was
+# retired (HTTP 410) and broke every build. The .orig tarball is the same upstream
+# source repacked, so this SHA256 differs from the old bitbucket download but the
+# extracted tree (game-music-emu-0.6.3) and the build are identical.
+$GME_SHA256   = '4c5a7614acaea44e5cb1423817d2889deb82674ddbc4e3e1291614304b86fca0'
 
 $repo = Resolve-Path (Join-Path $PSScriptRoot '..\..')
 if (-not $ZlibDir) { $ZlibDir = Join-Path $repo 'build\zlib' }
@@ -86,7 +90,7 @@ if (Test-Path (Join-Path $GmeDir 'lib\gme.lib')) {
     $work = New-Item -ItemType Directory -Force -Path (Join-Path ([IO.Path]::GetTempPath()) ("gme-" + [Guid]::NewGuid()))
     try {
         $tgz = Join-Path $work 'gme.tar.gz'
-        Get-Verified "https://bitbucket.org/mpyne/game-music-emu/downloads/game-music-emu-$GME_VERSION.tar.gz" $tgz $GME_SHA256
+        Get-Verified "https://deb.debian.org/debian/pool/main/g/game-music-emu/game-music-emu_$GME_VERSION.orig.tar.gz" $tgz $GME_SHA256
         tar -xzf $tgz -C $work
         $src = Join-Path $work "game-music-emu-$GME_VERSION"
         Write-Host "==> Configuring libgme (shared, release, with zlib) -> $GmeDir"
