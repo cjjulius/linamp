@@ -353,7 +353,10 @@ impl super::LinAmpApp {
         // status message left behind.
         if let Err(e) = &result {
             if let Some(ed) = self.tag_editor.as_mut() {
-                ed.status = format!("Error: {e}");
+                // `{e:#}` includes the underlying cause chain (the lofty error, not
+                // just our "writing ID3v2 to ..." context), so a failure is actually
+                // diagnosable from the status line.
+                ed.status = format!("Error: {e:#}");
             }
         }
         result.is_ok()
