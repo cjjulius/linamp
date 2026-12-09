@@ -196,6 +196,7 @@ impl super::LinAmpApp {
         self.playlist.current = cur;
         self.plview.selection = (start..start + count).collect();
         self.sort_key = SortKey::Custom;
+        self.playlist.mark_reordered();
     }
 
     /// Remove tracks: when `keep` is true keep only selected (crop), else remove

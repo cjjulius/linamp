@@ -466,6 +466,7 @@ impl super::LinAmpApp {
                 reorder_play_next(&mut self.playlist.tracks, self.playlist.current, &[i]);
             self.playlist.current = cur;
             self.sort_key = SortKey::Custom;
+            self.playlist.mark_reordered();
         }
         if let Some(i) = to_tag {
             // Edit by row index (not path) so saving refreshes the playlist entry.
