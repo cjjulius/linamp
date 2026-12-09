@@ -879,6 +879,18 @@ impl super::LinAmpApp {
         // close never triggers a save).
         if close || (do_save && self.save_tag_editor()) {
             self.tag_editor = None;
+            // Hand keyboard focus back to this instance's window explicitly, rather
+            // than leaving an OS focus vacuum when the File Info window disappears.
+            // Without this the window manager hands focus to whatever other
+            // always-on-top window is frontmost, which can be the Jump-to-file box
+            // of a *second* LinAmp instance. Prefer the playlist window the user was
+            // working in; fall back to the main window.
+            let target = if self.pl_visible {
+                egui::ViewportId::from_hash_of("linamp_pl")
+            } else {
+                egui::ViewportId::ROOT
+            };
+            ctx.send_viewport_cmd_to(target, egui::ViewportCommand::Focus);
         }
     }
 
