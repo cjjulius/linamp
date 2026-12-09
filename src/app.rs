@@ -1058,12 +1058,13 @@ struct JumpFile {
     query: String,
     sel: usize,
     /// Cached filtered playlist indices and the key they were built for
-    /// (lowercased query + playlist length). The filter is O(playlist) with a
-    /// string build per track, so recomputing it every frame stalled the whole app
-    /// on a large playlist (the EQ animation keeps the app repainting). Rebuild it
-    /// only when the query or the playlist changes.
+    /// (lowercased query + playlist length + reorder revision). The filter is
+    /// O(playlist) with a string build per track, so recomputing it every frame
+    /// stalled the whole app on a large playlist (the EQ animation keeps the app
+    /// repainting). Rebuild it only when the query or the playlist's contents or
+    /// order change.
     filtered: Vec<usize>,
-    filter_key: Option<(String, usize)>,
+    filter_key: Option<(String, usize, u64)>,
     /// Window outer position in egui points; None until the first open anchors it.
     pos: Option<egui::Pos2>,
     /// User/grip inner size; None uses `JUMP_DEFAULT_SIZE`.
@@ -1808,12 +1809,14 @@ impl LinAmpApp {
         self.playlist.tracks.insert(to, track);
         self.sort_key = SortKey::Custom;
         self.restore_current(cur);
+        self.playlist.mark_reordered();
     }
 
     fn sort_playlist(&mut self) {
         let cur = self.playlist.current_track().map(|t| t.path.clone());
         sort_tracks(&mut self.playlist.tracks, self.sort_key);
         self.restore_current(cur);
+        self.playlist.mark_reordered();
     }
 
     // ---- file dialogs ------------------------------------------------------
@@ -2982,6 +2985,7 @@ impl LinAmpApp {
                     if moved > 0 {
                         self.playlist.current = new_cur;
                         self.sort_key = SortKey::Custom;
+                        self.playlist.mark_reordered();
                     }
                 }
             }
@@ -3268,10 +3272,13 @@ impl LinAmpApp {
         // Rebuild the filtered index list only when the query or the playlist
         // changed; otherwise reuse the cache. Rebuilding every frame (a string build
         // per track) stalled the whole app on a large playlist, since the EQ
-        // animation keeps it repainting continuously.
+        // animation keeps it repainting continuously. The key tracks the length
+        // (any add/remove) and the reorder revision (a sort/reverse/move at the
+        // same length), so the list always mirrors the playlist's current order.
         let len = self.playlist.tracks.len();
+        let rev = self.playlist.revision();
         let stale = self.jump_file.as_ref().unwrap().filter_key.as_ref()
-            != Some(&(q.clone(), len));
+            != Some(&(q.clone(), len, rev));
         if stale {
             let filtered: Vec<usize> = self
                 .playlist
@@ -3294,7 +3301,7 @@ impl LinAmpApp {
                 .collect();
             let jf = self.jump_file.as_mut().unwrap();
             jf.filtered = filtered;
-            jf.filter_key = Some((q.clone(), len));
+            jf.filter_key = Some((q.clone(), len, rev));
         }
 
         // Move the highlight (reset to the top when the query changes).

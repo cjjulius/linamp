@@ -1569,6 +1569,12 @@ pub struct Playlist {
     /// Rebuilt lazily when the track count changes or the cycle is exhausted.
     shuffle_order: Vec<usize>,
     shuffle_pos: usize,
+    /// Bumped whenever the tracks are reordered without changing their count
+    /// (sort, reverse, move). Views that cache a derived ordering keyed on the
+    /// track count alone (the Jump-to-file filter) watch this so a re-sort while
+    /// they are open does not leave them showing the old order. Count-changing
+    /// edits are caught by the length itself, so they need not bump this.
+    rev: u64,
 }
 
 impl Playlist {
@@ -1578,6 +1584,18 @@ impl Playlist {
 
     pub fn len(&self) -> usize {
         self.tracks.len()
+    }
+
+    /// A revision stamp that changes when the tracks are reordered in place.
+    /// Combine with [`Playlist::len`] to detect any change to the ordering.
+    pub fn revision(&self) -> u64 {
+        self.rev
+    }
+
+    /// Note an in-place reordering of the tracks (same count, new order), so
+    /// order-caching views rebuild. Count-changing edits don't need this.
+    pub fn mark_reordered(&mut self) {
+        self.rev = self.rev.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
@@ -1691,6 +1709,7 @@ impl Playlist {
                 self.current = Some(cur + count);
             }
         }
+        self.mark_reordered();
         Some(at)
     }
 
@@ -1722,6 +1741,7 @@ impl Playlist {
         let cur = self.current_path();
         self.tracks.reverse();
         self.reselect(cur);
+        self.mark_reordered();
     }
 
     /// Target index for a relative "jump N tracks", the classic player's numpad
@@ -1744,6 +1764,7 @@ impl Playlist {
         let tracks = &mut self.tracks;
         fisher_yates(tracks.len(), |i, j| tracks.swap(i, j));
         self.reselect(cur);
+        self.mark_reordered();
     }
 
     /// Path of the currently-playing track, if any.
@@ -2773,6 +2794,28 @@ mod tests {
         assert_eq!(pl.tracks[0].path, PathBuf::from("/c.mp3"));
         assert_eq!(pl.tracks[2].path, PathBuf::from("/a.mp3"));
         assert_eq!(pl.current, Some(2)); // the once-first track is now last
+    }
+
+    #[test]
+    fn in_place_reorders_bump_the_revision() {
+        // The Jump-to-file filter caches its ordering keyed on (query, len,
+        // revision); a reorder at the same length must change the revision so the
+        // cache rebuilds. A count change is caught by the length instead, so it
+        // need not bump the revision.
+        let mut pl = pl_of(&["/a.mp3", "/b.mp3", "/c.mp3"], Some(0));
+        let r0 = pl.revision();
+        pl.reverse();
+        let r1 = pl.revision();
+        assert_ne!(r1, r0, "reverse bumps the revision");
+        pl.randomize();
+        assert_ne!(pl.revision(), r1, "randomize bumps the revision");
+        // move_tail_to only bumps when it actually moves the appended block.
+        let mut pl2 = pl_of(&["/a.mp3", "/b.mp3", "/c.mp3", "/d.mp3"], None);
+        let before = pl2.revision();
+        assert!(pl2.move_tail_to(1, 4).is_none(), "drop at the end moves nothing");
+        assert_eq!(pl2.revision(), before, "a no-op move leaves the revision");
+        assert!(pl2.move_tail_to(1, 0).is_some(), "moving to the front reorders");
+        assert_ne!(pl2.revision(), before, "a real move bumps the revision");
     }
 
     #[test]
