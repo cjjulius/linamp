@@ -515,14 +515,21 @@ fn sort_field_or_filename(value: &str, path: &std::path::Path) -> String {
 fn sort_tracks(tracks: &mut [crate::playlist::Track], key: SortKey) {
     match key {
         SortKey::Custom => {}
-        SortKey::Title => {
-            tracks.sort_by_cached_key(|a| sort_field_or_filename(&a.title, &a.path))
-        }
+        // Title sort breaks ties on the artist, and the artist sort breaks ties on
+        // the title, so same-named entries read in a sensible second order (e.g. an
+        // artist's songs run A-Z by title rather than clumping by album). Both keys
+        // fall back to the file name when their field is blank, so untagged files
+        // still sort among the tagged ones instead of to the top.
+        SortKey::Title => tracks.sort_by_cached_key(|a| {
+            (
+                sort_field_or_filename(&a.title, &a.path),
+                sort_field_or_filename(&a.artist, &a.path),
+            )
+        }),
         SortKey::Artist => tracks.sort_by_cached_key(|a| {
             (
                 sort_field_or_filename(&a.artist, &a.path),
-                a.album.to_lowercase(),
-                a.title.to_lowercase(),
+                sort_field_or_filename(&a.title, &a.path),
             )
         }),
         SortKey::Album => tracks.sort_by_cached_key(|a| {
@@ -4885,6 +4892,42 @@ mod tests {
         );
         // The untagged file must not be first (the old empty-string behaviour).
         assert_ne!(order[0], "ATHF - No Longer Safe.wav");
+    }
+
+    #[test]
+    fn artist_sort_breaks_ties_on_title_and_title_sort_on_artist() {
+        use crate::playlist::Track;
+        use std::path::PathBuf;
+
+        let track = |path: &str, artist: &str, album: &str, title: &str| {
+            let mut t = Track::new(PathBuf::from(path));
+            t.artist = artist.into();
+            t.album = album.into();
+            t.title = title.into();
+            t
+        };
+
+        // Same artist, songs on different albums. The album names are chosen so an
+        // (artist, album, title) order would NOT be alphabetical by title: the fix
+        // must order by title (song) within the artist, ignoring the album.
+        let mut by_artist = vec![
+            track("/m/3.mp3", "Artist A", "Aaa", "Gamma"),
+            track("/m/1.mp3", "Artist A", "Zzz", "Alpha"),
+            track("/m/2.mp3", "Artist A", "Mmm", "Beta"),
+        ];
+        sort_tracks(&mut by_artist, SortKey::Artist);
+        let titles: Vec<&str> = by_artist.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha", "Beta", "Gamma"]);
+
+        // Same title, different artists: by-title sort breaks ties on the artist.
+        let mut by_title = vec![
+            track("/m/c.mp3", "Carol", "X", "Shared"),
+            track("/m/a.mp3", "Alice", "X", "Shared"),
+            track("/m/b.mp3", "Bob", "X", "Shared"),
+        ];
+        sort_tracks(&mut by_title, SortKey::Title);
+        let artists: Vec<&str> = by_title.iter().map(|t| t.artist.as_str()).collect();
+        assert_eq!(artists, vec!["Alice", "Bob", "Carol"]);
     }
 
     #[test]
