@@ -1820,6 +1820,18 @@ impl LinAmpApp {
     }
 
     fn sort_playlist(&mut self) {
+        // A tag-based sort keys on each track's tags, so every track must have been
+        // read from disk first - not just the ones already scrolled into view. With
+        // lazy tag loading (tag_on_load off) an unread track has empty fields and
+        // would sort by its file name instead of its tag (e.g. an MP3 carrying only
+        // an ID3v1 tag sorted as if untagged). load_all is idempotent, so tracks
+        // already read cost nothing. Filename/Path sorts need no tags, so skip it.
+        if matches!(
+            self.sort_key,
+            SortKey::Title | SortKey::Artist | SortKey::Album | SortKey::Duration
+        ) {
+            self.playlist.load_all();
+        }
         let cur = self.playlist.current_track().map(|t| t.path.clone());
         sort_tracks(&mut self.playlist.tracks, self.sort_key);
         self.restore_current(cur);
@@ -4859,6 +4871,60 @@ mod tests {
             ["/z/Alpha.mp3", "/a/beta.mp3"].iter().map(|p| file_name_key(Path::new(p))).collect();
         names.sort();
         assert_eq!(names, vec!["alpha.mp3".to_string(), "beta.mp3".to_string()]);
+    }
+
+    #[test]
+    fn artist_sort_reads_id3v1_tags_not_filenames() {
+        // A by-artist sort must key on each track's tag, including an MP3 that
+        // carries only an ID3v1 trailer (no ID3v2). These two files are named so
+        // that sorting by file name gives the opposite order to sorting by artist,
+        // so a filename fallback is unmistakable. sort_playlist loads every track
+        // before a tag sort; this exercises the load-then-sort the fix relies on.
+        use crate::playlist::Track;
+
+        fn write_v1_mp3(path: &std::path::Path, title: &str, artist: &str) {
+            // 16 valid MPEG-1 Layer III frames (so lofty recognises the audio) with
+            // a 128-byte ID3v1 trailer and no ID3v2 header.
+            let mut frame = vec![0xFFu8, 0xFB, 0x90, 0x00];
+            frame.resize(417, 0);
+            let mut bytes: Vec<u8> = frame.iter().cycle().take(417 * 16).copied().collect();
+            let field = |s: &str, n: usize| {
+                let mut v: Vec<u8> = s.bytes().take(n).collect();
+                v.resize(n, 0);
+                v
+            };
+            bytes.extend_from_slice(b"TAG");
+            bytes.extend_from_slice(&field(title, 30));
+            bytes.extend_from_slice(&field(artist, 30));
+            bytes.extend_from_slice(&field("Album", 30));
+            bytes.extend_from_slice(&field("2020", 4));
+            bytes.extend_from_slice(&field("", 30));
+            bytes.push(0xFF); // genre: none
+            std::fs::write(path, &bytes).unwrap();
+        }
+
+        let dir = std::env::temp_dir().join(format!("linamp_v1sort_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let aaa = dir.join("aaa.mp3"); // file sorts first, artist "Zebra" sorts last
+        let zzz = dir.join("zzz.mp3"); // file sorts last, artist "Alpha" sorts first
+        write_v1_mp3(&aaa, "My Song", "Zebra Artist");
+        write_v1_mp3(&zzz, "Other", "Alpha Artist");
+
+        // Freshly added tracks are unloaded (lazy). sort_playlist loads them first;
+        // mirror that here, then sort.
+        let mut tracks = vec![Track::new(aaa.clone()), Track::new(zzz.clone())];
+        for t in &mut tracks {
+            t.load();
+        }
+        assert_eq!(tracks[0].artist, "Zebra Artist", "ID3v1 artist must be read");
+        sort_tracks(&mut tracks, SortKey::Artist);
+
+        let order: Vec<&str> =
+            tracks.iter().map(|t| t.path.file_name().unwrap().to_str().unwrap()).collect();
+        // Alpha before Zebra -> by artist, NOT by file name (which would be aaa, zzz).
+        assert_eq!(order, vec!["zzz.mp3", "aaa.mp3"], "must sort by the ID3v1 artist");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
