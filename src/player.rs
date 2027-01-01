@@ -751,13 +751,48 @@ pub(crate) fn open_source(path: &Path) -> Result<Box<dyn Source<Item = f32> + Se
     if crate::vgmstream::is_vgmstream(path) {
         return Ok(Box::new(crate::vgmstream::open(path)?));
     }
-    Ok(Box::new(crate::decode::open_file(path)?))
+    // Default: symphonia. On an open failure, fall back to FFmpeg (when built with
+    // it) for a container or codec symphonia cannot demux but FFmpeg can - e.g. MP3
+    // audio wrapped in a WAV/RIFF container (WAVE_FORMAT_MPEGLAYER3, 0x0055), which
+    // carries a .mp3 extension but is not a raw MPEG stream. The original symphonia
+    // error is surfaced when FFmpeg also fails or is not compiled in.
+    match crate::decode::open_file(path) {
+        Ok(s) => Ok(Box::new(s)),
+        Err(sym_err) => {
+            #[cfg(feature = "ffmpeg")]
+            if let Ok(s) = crate::ffdec::open(path) {
+                return Ok(Box::new(s));
+            }
+            Err(sym_err)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::crossfade_step;
     use super::{device_action, DeviceAction};
+
+    // MP3-in-WAV is only recoverable when built with FFmpeg (the fallback decoder);
+    // the default pure-Rust test build cannot open it, so this runs only there.
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn open_source_plays_mp3_wrapped_in_wav_via_ffmpeg() {
+        // MP3 audio inside a WAV/RIFF container, mis-named .mp3 - symphonia rejects
+        // it, so open_source must fall back to FFmpeg instead of failing to play.
+        let audio = crate::decode::tests::mpeg_frames();
+        let bytes = crate::decode::tests::mp3_in_wav(&audio);
+        let dir = std::env::temp_dir();
+        let p = dir.join(format!("linamp_mp3wav_play_{}.mp3", std::process::id()));
+        std::fs::write(&p, &bytes).unwrap();
+        let r = super::open_source(&p);
+        assert!(
+            r.is_ok(),
+            "MP3-in-WAV should play via the FFmpeg fallback: {:?}",
+            r.err()
+        );
+        let _ = std::fs::remove_file(&p);
+    }
 
     #[test]
     fn device_action_covers_the_unplug_replug_edge() {

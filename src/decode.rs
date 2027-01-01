@@ -506,8 +506,62 @@ fn media_duration(fmt: &dyn symphonia::core::formats::FormatReader) -> Option<Du
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A minimal WAV/RIFF file whose `fmt ` chunk declares the MP3 codec
+    /// (WAVE_FORMAT_MPEGLAYER3, 0x0055) with `data` holding `audio`. This is the
+    /// shape of an MP3-in-WAV mis-named `.mp3`: symphonia can't demux it, FFmpeg can.
+    pub(crate) fn mp3_in_wav(audio: &[u8]) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&0x0055u16.to_le_bytes()); // wFormatTag = MP3
+        fmt.extend_from_slice(&2u16.to_le_bytes()); // channels
+        fmt.extend_from_slice(&44100u32.to_le_bytes()); // samples/sec
+        fmt.extend_from_slice(&16000u32.to_le_bytes()); // avg bytes/sec
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // block align
+        fmt.extend_from_slice(&0u16.to_le_bytes()); // bits/sample
+        fmt.extend_from_slice(&12u16.to_le_bytes()); // cbSize (MPEGLAYER3 extension)
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // wID = MPEG
+        fmt.extend_from_slice(&2u32.to_le_bytes()); // fdwFlags
+        fmt.extend_from_slice(&417u16.to_le_bytes()); // nBlockSize
+        fmt.extend_from_slice(&1u16.to_le_bytes()); // nFramesPerBlock
+        fmt.extend_from_slice(&0u16.to_le_bytes()); // nCodecDelay
+        let mut body = Vec::new();
+        body.extend_from_slice(b"WAVE");
+        body.extend_from_slice(b"fmt ");
+        body.extend_from_slice(&(fmt.len() as u32).to_le_bytes());
+        body.extend_from_slice(&fmt);
+        body.extend_from_slice(b"data");
+        body.extend_from_slice(&(audio.len() as u32).to_le_bytes());
+        body.extend_from_slice(audio);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    /// 16 valid MPEG-1 Layer III frame headers, zero-padded to 417 bytes each.
+    pub(crate) fn mpeg_frames() -> Vec<u8> {
+        let mut one = vec![0xFFu8, 0xFB, 0x90, 0x00];
+        one.resize(417, 0);
+        one.iter().cycle().take(417 * 16).copied().collect()
+    }
+
+    #[test]
+    fn symphonia_rejects_mp3_in_wav() {
+        // symphonia's WAV reader does not support the MP3 codec, so an MP3-in-WAV
+        // file fails here - which is why open_source falls back to FFmpeg for it.
+        let dir = std::env::temp_dir();
+        let p = dir.join(format!("linamp_mp3wav_{}.mp3", std::process::id()));
+        std::fs::write(&p, mp3_in_wav(&mpeg_frames())).unwrap();
+        let err = match open_file(&p) {
+            Ok(_) => panic!("symphonia unexpectedly opened an MP3-in-WAV"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("wav"), "expected a wav-format error, got: {err}");
+        let _ = std::fs::remove_file(&p);
+    }
 
     #[test]
     fn open_file_decodes_and_seeks_an_mp2() {
