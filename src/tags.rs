@@ -549,55 +549,134 @@ fn id3v2_total_size(buf: &[u8]) -> Option<usize> {
     Some(10 + size + footer)
 }
 
-/// Make a file writable by lofty when a malformed ID3v2 frame has made it
-/// completely unparseable (lofty aborts the whole read on a bad frame, in every
-/// parsing mode, which then also fails every write with "No format could be
-/// determined"). When that happens and the file starts with an ID3v2 tag, strip
-/// that tag so a fresh one can be written; the broken frames are unreadable by
-/// lofty anyway, so nothing recoverable is lost. The strip is done on a temp copy
-/// that is verified parseable before it atomically replaces the original, so a
-/// file that stays unreadable (damage elsewhere) is left untouched.
-///
-/// A file lofty can already read is returned unchanged, so the normal write path
-/// keeps preserving its existing frames.
-fn repair_unreadable_id3(path: &Path) -> Result<()> {
+use lofty::id3::v2::Id3v2Tag;
+
+/// Whether `b` begins with a plausible MPEG audio frame header: the 11-bit frame
+/// sync plus a version/layer/bitrate/sample-rate that aren't the reserved or
+/// "bad" values. Used to tell the real audio apart from tag bytes and zero
+/// padding when locating where a file's audio starts.
+fn is_mpeg_frame_sync(b: &[u8]) -> bool {
+    b.len() >= 3
+        && b[0] == 0xFF
+        && (b[1] & 0xE0) == 0xE0 // 11-bit frame sync
+        && (b[1] & 0x18) != 0x08 // MPEG version id not the reserved value
+        && (b[1] & 0x06) != 0x00 // layer not the reserved value
+        && (b[2] >> 4) != 0x0F // bitrate index not "bad"
+        && ((b[2] >> 2) & 0x03) != 0x03 // sample-rate index not reserved
+}
+
+/// Offset of the first MPEG audio frame in a file whose leading ID3v2 tag is
+/// followed by *more than just audio*: a second ID3v2 tag and/or a run of junk
+/// bytes before the first frame. lofty reads such a file (the first tag parses
+/// fine) but cannot *write* it, because its save path probes for the audio and,
+/// defeated by the gap, fails with "No format could be determined from the
+/// provided file". Returns `None` when the file is clean (a frame sits right
+/// after the single leading tag) or has no leading ID3v2 tag at all, so those
+/// files are left untouched.
+fn audio_offset_past_junk(bytes: &[u8]) -> Option<usize> {
+    let first = id3v2_total_size(bytes)?;
+    if first >= bytes.len() {
+        return None; // implausible size: don't touch it
+    }
+    // Clean layout: the audio frame sits immediately after the single leading tag.
+    if is_mpeg_frame_sync(&bytes[first..]) {
+        return None;
+    }
+    // Otherwise walk any further consecutive ID3v2 tags (some taggers emit a second,
+    // padding-only one)...
+    let mut off = first;
+    while bytes[off..].starts_with(b"ID3") {
+        match id3v2_total_size(&bytes[off..]) {
+            Some(n) if off.checked_add(n).is_some_and(|e| e < bytes.len()) => off += n,
+            _ => break,
+        }
+    }
+    // ...then skip junk to the first plausible frame sync, within a bounded window so
+    // a corrupt file never drags us through a multi-megabyte scan for a false match.
+    let limit = (off + 64 * 1024).min(bytes.len());
+    (off..limit).find(|&i| is_mpeg_frame_sync(&bytes[i..]))
+}
+
+/// Write `audio` (the file with its leading tag/junk stripped) to a temp copy,
+/// re-attach the `preserved` frames if any — which doubles as confirming the
+/// stripped copy is now writable — carry the original's permissions across, then
+/// atomically replace the original. If the stripped copy still defeats lofty's
+/// save probe, the original is left untouched and the caller's own write surfaces
+/// the real error.
+fn replace_with_stripped(path: &Path, audio: &[u8], preserved: Option<&Id3v2Tag>) -> Result<()> {
     use lofty::config::WriteOptions;
-    use lofty::id3::v2::Id3v2Tag;
     use lofty::tag::TagExt;
 
-    if lofty::read_from_path(path).is_ok() {
-        return Ok(()); // readable: nothing to repair, keep all frames
-    }
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let Some(off) = id3v2_total_size(&bytes) else {
-        return Ok(()); // no leading ID3v2 to blame: let the write surface its error
-    };
-    if off >= bytes.len() {
-        return Ok(()); // implausible size: don't truncate the file
-    }
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = dir.join(format!(".linamp-id3repair-{}.tmp", std::process::id()));
-    std::fs::write(&tmp, &bytes[off..])
+    std::fs::write(&tmp, audio)
         .with_context(|| format!("writing repaired copy for {}", path.display()))?;
-    // Confirm the strip actually unblocked writing before replacing the original.
-    // lofty's *read* stays strict (a file can carry a second broken tag, as some
-    // taggers emit), but writing a fresh tag only needs it to locate the audio,
-    // which it now can. A failed probe means stripping did not help, so leave the
-    // original untouched and let the caller's write surface the real error.
-    let writable = Id3v2Tag::new()
-        .save_to_path(&tmp, WriteOptions::default())
-        .is_ok();
+    let writable = match preserved {
+        Some(tag) => tag.save_to_path(&tmp, WriteOptions::default()).is_ok(),
+        None => Id3v2Tag::new()
+            .save_to_path(&tmp, WriteOptions::default())
+            .is_ok(),
+    };
     if !writable {
         let _ = std::fs::remove_file(&tmp);
         return Ok(());
     }
-    // Carry the original's permissions onto the replacement.
     if let Ok(meta) = std::fs::metadata(path) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
     std::fs::rename(&tmp, path)
         .with_context(|| format!("replacing {} with its repaired copy", path.display()))?;
     Ok(())
+}
+
+/// Make a file writable by lofty when its ID3v2 layout defeats lofty's save path,
+/// which otherwise fails every write with "No format could be determined". Two
+/// failure modes are repaired:
+///
+/// * The file is *unreadable*: a malformed frame in the leading tag makes lofty
+///   abort the whole read (in every parsing mode). Strip that tag so a fresh one
+///   can be written; its frames are unreadable anyway, so nothing recoverable is
+///   lost.
+/// * The file is *readable but not writable*: the leading tag parses, so the file
+///   plays and shows its tags, but a second ID3v2 tag and/or a junk gap before the
+///   audio defeats lofty's save-time format probe. Strip everything down to the
+///   first audio frame and re-attach the frames lofty already parsed, so nothing
+///   the user can see is lost.
+///
+/// In both cases the rewrite happens on a temp copy that is verified writable
+/// before it atomically replaces the original, so a file that stays unwritable is
+/// left untouched. A clean file lofty can already read *and* write is returned
+/// unchanged, so the normal write path keeps preserving all its frames.
+fn repair_id3_for_write(path: &Path) -> Result<()> {
+    use lofty::file::TaggedFileExt;
+    use lofty::tag::TagType;
+
+    match lofty::read_from_path(path) {
+        Ok(tagged) => {
+            // Readable: only a second tag or a junk gap before the audio still blocks
+            // a write. Detect that precisely; a clean file is left untouched.
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let Some(audio_start) = audio_offset_past_junk(&bytes) else {
+                return Ok(());
+            };
+            let preserved: Option<Id3v2Tag> =
+                tagged.tag(TagType::Id3v2).cloned().map(Id3v2Tag::from);
+            replace_with_stripped(path, &bytes[audio_start..], preserved.as_ref())
+        }
+        Err(_) => {
+            // Unreadable: strip the leading (broken) tag so a fresh one can be written.
+            let bytes =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            let Some(off) = id3v2_total_size(&bytes) else {
+                return Ok(()); // no leading ID3v2 to blame: let the write surface its error
+            };
+            if off >= bytes.len() {
+                return Ok(()); // implausible size: don't truncate the file
+            }
+            replace_with_stripped(path, &bytes[off..], None)
+        }
+    }
 }
 
 /// Write the ID3v2 tag only, leaving any ID3v1 tag in place. Used by the mass
@@ -609,9 +688,10 @@ pub fn write_id3v2_only(path: &Path, f: &Id3Fields, id3v23: bool) -> Result<()> 
     use lofty::file::TaggedFileExt;
     use lofty::id3::v2::Id3v2Tag;
     use lofty::tag::{Tag, TagExt, TagType};
-    // A malformed existing ID3v2 tag makes lofty refuse the whole file; strip it so
-    // the write below can proceed (no-op for a file lofty can already read).
-    repair_unreadable_id3(path)?;
+    // A malformed existing ID3v2 tag, or a second tag / junk gap before the audio,
+    // makes lofty refuse to write the whole file; repair it so the write below can
+    // proceed (no-op for a file lofty can already read and write).
+    repair_id3_for_write(path)?;
     let existing = lofty::read_from_path(path)
         .ok()
         .and_then(|t| t.tag(TagType::Id3v2).cloned());
@@ -938,10 +1018,11 @@ pub fn write_id3(
             EDITABLE_EXTS.join(", ")
         );
     }
-    // A malformed existing ID3v2 tag makes lofty refuse the whole file (both the
-    // read below and the save). Strip it first so the write can proceed; a no-op
-    // for a file lofty can already read, which keeps preserving its other frames.
-    repair_unreadable_id3(path)?;
+    // A malformed existing ID3v2 tag, or a second tag / junk gap before the audio,
+    // makes lofty refuse to write the whole file (both the ID3v2 save below and the
+    // ID3v1 save after it). Repair it first so the writes can proceed; a no-op for a
+    // file lofty can already read and write, which keeps preserving its other frames.
+    repair_id3_for_write(path)?;
     // ID3v2 first: start from the existing tag so we don't drop other frames.
     match v2 {
         Some(f) => {
@@ -1195,17 +1276,122 @@ mod tests {
 
     #[test]
     fn repair_leaves_a_readable_file_untouched() {
-        // A file lofty can read must be returned byte-for-byte unchanged, so the
-        // normal write path keeps preserving its frames.
+        // A clean file lofty can read and write must be returned byte-for-byte
+        // unchanged, so the normal write path keeps preserving its frames.
         let dir = std::env::temp_dir();
         let path = dir.join(format!("linamp_goodid3_{}.mp3", std::process::id()));
         std::fs::write(&path, mpeg_audio()).unwrap(); // tagless but valid MPEG
         assert!(lofty::read_from_path(&path).is_ok());
         let before = std::fs::read(&path).unwrap();
-        repair_unreadable_id3(&path).unwrap();
+        repair_id3_for_write(&path).unwrap();
         let after = std::fs::read(&path).unwrap();
         assert_eq!(before, after, "a readable file must not be rewritten");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Build an ID3v2.3 header for a body of `body_len` bytes (synchsafe size, no
+    /// flags/footer).
+    fn id3v23_header(body_len: usize) -> Vec<u8> {
+        vec![
+            b'I', b'D', b'3', 3, 0, 0,
+            ((body_len >> 21) & 0x7f) as u8, ((body_len >> 14) & 0x7f) as u8,
+            ((body_len >> 7) & 0x7f) as u8, (body_len & 0x7f) as u8,
+        ]
+    }
+
+    #[test]
+    fn write_repairs_an_mp3_with_a_second_tag_and_junk_before_audio() {
+        // The reported Chumbawamba file: a real leading ID3v2.3 tag that lofty reads
+        // fine (so the track plays and shows its tags), followed by a SECOND,
+        // padding-only ID3v2.3 tag and then a run of junk zeros before the audio.
+        // lofty can read such a file but its save path can't locate the audio, so
+        // every write failed with "No format could be determined from the provided
+        // file". The repair must strip down to the audio, keep the first tag's
+        // fields, and let the edit go through.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("linamp_dbltag_{}.mp3", std::process::id()));
+
+        // Tag 1: a TIT2 frame carrying a real title.
+        let mut frame = b"TIT2".to_vec();
+        let text = b"\x00Amnesia"; // Latin-1 encoding byte + text
+        frame.extend_from_slice(&(text.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(text);
+        let mut bytes = id3v23_header(frame.len());
+        bytes.extend_from_slice(&frame);
+        // Tag 2: an empty ID3v2.3 tag, 2038 bytes of zero padding (as the file had).
+        bytes.extend_from_slice(&id3v23_header(2038));
+        bytes.extend(std::iter::repeat(0u8).take(2038));
+        // 1044 bytes of junk zeros between the tags and the audio.
+        bytes.extend(std::iter::repeat(0u8).take(1044));
+        bytes.extend_from_slice(&mpeg_audio());
+        std::fs::write(&path, &bytes).unwrap();
+
+        // Preconditions: lofty reads it (title comes through) but cannot save to it.
+        let read = read_id3(&path);
+        assert_eq!(
+            read.1.as_ref().map(|x| x.title.clone()),
+            Some("Amnesia".to_string()),
+            "lofty should read the first tag before repair"
+        );
+        {
+            use lofty::config::WriteOptions;
+            use lofty::tag::TagExt;
+            assert!(
+                Id3v2Tag::new()
+                    .save_to_path(&path, WriteOptions::default())
+                    .is_err(),
+                "the crafted file should be unwritable before repair"
+            );
+            // Re-write it: the trial save above may have partially touched the file.
+            std::fs::write(&path, &bytes).unwrap();
+        }
+
+        // Editing a field must now succeed instead of erroring.
+        let mut f = Id3Fields::default();
+        f.title = "Amnesia".into();
+        f.artist = "Chumbawamba".into();
+        let res = write_id3(&path, None, Some(&f), true);
+        assert!(res.is_ok(), "write after repair should succeed: {res:?}");
+
+        // The edit reads back, and the file is now cleanly writable a second time.
+        let (_v1, v2) = read_id3(&path);
+        assert_eq!(v2.map(|x| x.artist), Some("Chumbawamba".to_string()));
+        {
+            use lofty::config::WriteOptions;
+            use lofty::tag::TagExt;
+            assert!(
+                Id3v2Tag::new()
+                    .save_to_path(&path, WriteOptions::default())
+                    .is_ok(),
+                "the repaired file should be writable"
+            );
+        }
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn audio_offset_past_junk_finds_the_frame_and_ignores_clean_files() {
+        // A clean [single tag][audio] file: nothing to strip.
+        let mut clean = id3v23_header(4);
+        clean.extend_from_slice(&[0, 0, 0, 0]); // 4 padding bytes inside the tag
+        clean.extend_from_slice(&mpeg_audio());
+        assert_eq!(audio_offset_past_junk(&clean), None);
+
+        // A tagless file (no leading ID3v2): nothing to strip.
+        assert_eq!(audio_offset_past_junk(&mpeg_audio()), None);
+
+        // Second tag + junk before the audio: the offset is the first frame.
+        let mut junky = id3v23_header(4);
+        junky.extend_from_slice(&[0, 0, 0, 0]);
+        junky.extend_from_slice(&id3v23_header(20));
+        junky.extend(std::iter::repeat(0u8).take(20));
+        junky.extend(std::iter::repeat(0u8).take(100)); // junk gap
+        let audio_at = junky.len();
+        junky.extend_from_slice(&mpeg_audio());
+        assert_eq!(audio_offset_past_junk(&junky), Some(audio_at));
+        assert!(is_mpeg_frame_sync(&junky[audio_at..]));
     }
 
     #[test]
