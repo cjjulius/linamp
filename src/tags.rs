@@ -608,7 +608,14 @@ fn replace_with_stripped(path: &Path, audio: &[u8], preserved: Option<&Id3v2Tag>
     use lofty::tag::TagExt;
 
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = dir.join(format!(".linamp-id3repair-{}.tmp", std::process::id()));
+    // The temp name must be unique per operation, not just per process: two repairs
+    // running at once in the same directory (the test suite does exactly this, and a
+    // future concurrent caller could too) must not share a temp path, or on Windows
+    // one side's open handle makes the other's write/rename fail with a sharing
+    // violation. A process-wide counter plus the pid keeps each attempt distinct.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".linamp-id3repair-{}-{}.tmp", std::process::id(), seq));
     std::fs::write(&tmp, audio)
         .with_context(|| format!("writing repaired copy for {}", path.display()))?;
     let writable = match preserved {
